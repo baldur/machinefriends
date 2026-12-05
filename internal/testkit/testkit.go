@@ -16,14 +16,12 @@ import (
 	"github.com/baldur/machinefriends/internal/ui"
 )
 
-// Capture records output instead of printing, and answers confirmations.
+// Capture records output instead of printing.
 type Capture struct {
-	mu      sync.Mutex
-	out     strings.Builder
-	slots   map[string]*strings.Builder
-	ends    map[string]string
-	answer  bool
-	Prompts []string
+	mu    sync.Mutex
+	out   strings.Builder
+	slots map[string]*strings.Builder
+	ends  map[string]string
 }
 
 func (c *Capture) Print(s string) { c.mu.Lock(); c.out.WriteString(s); c.mu.Unlock() }
@@ -48,13 +46,7 @@ func (c *Capture) SlotText(slot, s string) {
 func (c *Capture) SlotStatus(string, string)    {}
 func (c *Capture) SlotStats(string, llm.Stats)  {}
 func (c *Capture) SlotEnd(slot, summary string) { c.mu.Lock(); c.ends[slot] = summary; c.mu.Unlock() }
-func (c *Capture) Confirm(p string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.Prompts = append(c.Prompts, p)
-	return c.answer
-}
-func (c *Capture) String() string { c.mu.Lock(); defer c.mu.Unlock(); return c.out.String() }
+func (c *Capture) String() string               { c.mu.Lock(); defer c.mu.Unlock(); return c.out.String() }
 func (c *Capture) Reply(slot string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()

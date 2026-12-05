@@ -3,13 +3,9 @@ package tools
 import (
 	"context"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/baldur/machinefriends/internal/testkit"
 )
 
 // --- tools ---
@@ -78,21 +74,6 @@ func TestApplyEditShowsClosestLines(t *testing.T) {
 	}
 }
 
-func TestUnifiedDiff(t *testing.T) {
-	oldC := "a\nb\nc\nd\ne\nf\ng\nh\n"
-	newC := "a\nb\nc\nX\nd\ne\nf\ng\nh\n"
-	d := unifiedDiff("f.txt", oldC, newC)
-	if strings.Count(d, "\n+X\n") != 1 || strings.Count(d, "\n+") != 2 || strings.Count(d, "\n-") != 0 {
-		t.Errorf("an insertion should add exactly one line:\n%s", d)
-	}
-	if !strings.Contains(d, "@@ -1,6 +1,7 @@") {
-		t.Errorf("bad hunk header:\n%s", d)
-	}
-	if unifiedDiff("f", oldC, oldC) != "" {
-		t.Error("identical content should give empty diff")
-	}
-}
-
 func TestResolvePath(t *testing.T) {
 	for _, bad := range []string{"../x", "/etc/passwd", ".agent/history", ".git/config", "a/../../x"} {
 		if _, err := ResolvePath(bad); err == nil {
@@ -126,104 +107,5 @@ func TestExecCancelKillsChildren(t *testing.T) {
 	}
 	if r.OK || !strings.Contains(r.Output, "cancelled") {
 		t.Errorf("got %+v", r)
-	}
-}
-
-func TestIsSafeCommand(t *testing.T) {
-	for _, ok := range []string{"go test ./...", "go build", "ls -la", "git status", "git diff HEAD~1", "cat main.go"} {
-		if !IsSafeCommand(ok) {
-			t.Errorf("%q should be safe", ok)
-		}
-	}
-	for _, bad := range []string{"rm -rf x", "git push", "git reset --hard", "ls && rm -rf ~", "cat x > y", "go run .", "echo $(whoami)", "gofmt -w ."} {
-		if IsSafeCommand(bad) {
-			t.Errorf("%q should need confirmation", bad)
-		}
-	}
-}
-
-func TestWriteAndUndo(t *testing.T) {
-	t.Chdir(t.TempDir())
-	testkit.UseCapture(t)
-
-	os.WriteFile("f.txt", []byte("v1\n"), 0644)
-	if r := Write("f.txt", "v2\n"); !r.OK {
-		t.Fatal(r.Output)
-	}
-	if r := Write("new/g.txt", "g\n"); !r.OK {
-		t.Fatal(r.Output)
-	}
-	UndoLast()
-	if _, err := os.Stat(filepath.Join("new", "g.txt")); !os.IsNotExist(err) {
-		t.Error("undo should remove a file the agent created")
-	}
-	UndoLast()
-	if b, _ := os.ReadFile("f.txt"); string(b) != "v1\n" {
-		t.Errorf("undo restored %q", b)
-	}
-	if msg := UndoLast(); msg != "nothing to undo" {
-		t.Errorf("got %q", msg)
-	}
-}
-
-func TestDiffModeRejection(t *testing.T) {
-	t.Chdir(t.TempDir())
-	c := testkit.UseCapture(t)
-	DiffMode = true
-	defer func() { DiffMode = false }()
-	os.WriteFile("f.txt", []byte("v1\n"), 0644)
-	if r := Write("f.txt", "v2\n"); r.OK || !strings.Contains(r.Output, "rejected") {
-		t.Errorf("rejected change should fail: %+v", r)
-	}
-	if b, _ := os.ReadFile("f.txt"); string(b) != "v1\n" {
-		t.Error("file must not change when rejected")
-	}
-	if !strings.Contains(c.String(), "+v2") {
-		t.Error("diff should be shown")
-	}
-}
-
-func TestAutoCommit(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	t.Chdir(t.TempDir())
-	testkit.UseCapture(t)
-	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
-		t.Setenv(k, "test")
-	}
-	for _, k := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
-		t.Setenv(k, "test@example.com")
-	}
-	git := func(args ...string) string {
-		out, err := exec.Command("git", args...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return string(out)
-	}
-	git("init", "-q")
-	os.WriteFile("user.txt", []byte("1\n"), 0644)
-	git("add", ".")
-	git("commit", "-q", "-m", "init")
-	os.WriteFile("user.txt", []byte("2\n"), 0644) // user's own uncommitted change
-	os.WriteFile("agent.txt", []byte("a\n"), 0644)
-
-	AutoCommit([]string{"agent.txt"}, "add agent.txt", "make a file")
-
-	if log := git("log", "--format=%s", "-1"); strings.TrimSpace(log) != "add agent.txt" {
-		t.Errorf("last commit = %q", log)
-	}
-	if st := git("status", "--short"); !strings.Contains(st, "M user.txt") || strings.Contains(st, "agent.txt") {
-		t.Errorf("only agent files should be committed, status:\n%s", st)
-	}
-}
-
-func TestCommitSubject(t *testing.T) {
-	if s := commitSubject("", "fix bug"); s != "agent: fix bug" {
-		t.Errorf("got %q", s)
-	}
-	if s := commitSubject(strings.Repeat("x", 100), ""); len(s) != 72 {
-		t.Errorf("subject should be capped, got %d chars", len(s))
 	}
 }

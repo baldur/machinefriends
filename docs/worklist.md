@@ -3,7 +3,9 @@
 MachineFriends has two halves:
 
 - **The REPL** (`machinefriends`): you talk to one or more models side by side,
-  with their settings and context use visible. That's for poking at models.
+  with their settings and context use visible. That's for poking at models; it
+  never changes your files. A message to a slot in agent mode is queued as a
+  task (pinned to that slot's model) instead.
 - **The worklist**: any project on this Mac can hand MachineFriends a task. A
   background **worker** decides when and where each task runs: on a local model
   when the Mac is free, on a cloud model (Amazon Bedrock) when it isn't and the
@@ -189,8 +191,9 @@ passed; like every task, it only starts when the machine allows.
 
 ## Comparing models on a coding task
 
-The REPL compares chat replies side by side; for coding work, queue the same
-task once per model:
+The REPL compares chat replies side by side. For coding work, queue the same
+task once per model, either by sending one message to several agent-mode slots
+in the REPL, or from the command line:
 
 ```sh
 machinefriends submit --compare local-coder,cloud-coder,cloud-devstral "Add a Median func with tests"

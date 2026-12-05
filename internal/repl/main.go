@@ -19,7 +19,6 @@ import (
 	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/llm"
 	"github.com/baldur/machinefriends/internal/session"
-	"github.com/baldur/machinefriends/internal/tools"
 	"github.com/baldur/machinefriends/internal/ui"
 )
 
@@ -41,9 +40,8 @@ func Main() {
 	}
 	model := "qwen3-next:80b-a3b-instruct-q4_K_M"
 	numCtx := 32768
-	maxTurns := 25
-	mode := "agent"
-	var stream, verbose, resume, native, confirmExec, autoCommit, plain bool
+	mode := "chat"
+	var verbose, resume, plain bool
 	var words []string
 
 	args := os.Args[1:]
@@ -76,22 +74,10 @@ func Main() {
 			}
 		case "--ctx":
 			numCtx, i = intArg(i, "--ctx")
-		case "--max-turns":
-			maxTurns, i = intArg(i, "--max-turns")
-		case "--stream", "-s":
-			stream = true
 		case "--verbose", "-V":
 			verbose = true
-		case "--diff":
-			tools.DiffMode = true
 		case "--resume":
 			resume = true
-		case "--native-tools":
-			native = true
-		case "--confirm-exec":
-			confirmExec = true
-		case "--auto-commit":
-			autoCommit = true
 		case "--plain":
 			plain = true
 		case "--tui":
@@ -113,11 +99,6 @@ func Main() {
 
 	first := agent.NewAgent(model, numCtx)
 	first.Mode = mode
-	first.MaxTurns = maxTurns
-	first.Stream = stream
-	first.Native = native
-	first.ConfirmExec = confirmExec
-	first.AutoCommit = autoCommit
 	sess := session.NewSession(first)
 	go llm.FetchModelInfo(context.Background(), model)
 
@@ -129,15 +110,12 @@ func Main() {
 		}
 	}
 	if verbose {
-		fmt.Printf("  model: %s  mode: %s  ctx: %d  max turns: %d  native tools: %v  ollama: %s\n",
-			model, mode, numCtx, maxTurns, native, llm.OllamaURL())
+		fmt.Printf("  model: %s  mode: %s  ctx: %d  ollama: %s\n", model, mode, numCtx, llm.OllamaURL())
 	}
 
-	// One-shot mode: run the task in the first slot; Ctrl-C cancels it.
+	// One-shot mode: send the message to the first slot (a chat reply, or a
+	// queued task for an agent slot); Ctrl-C cancels it.
 	if len(words) > 0 {
-		if tools.DiffMode {
-			fmt.Println("  diff mode: every file change is shown and needs confirmation")
-		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		err := sess.Send(ctx, strings.Join(words, " "))
 		stop()
@@ -233,33 +211,29 @@ func runREPL(sess *session.Session) {
 }
 
 func printHelp() {
-	fmt.Print(`MachineFriends - a REPL for working with local models (Ollama)
+	fmt.Print(`MachineFriends - a workbench for local and cloud models
 
-usage: machinefriends [flags] [task]
+usage: machinefriends [flags] [message]
        machinefriends submit|queue|show|worker|... (the work queue, see below)
 
 Talk to one or more models side by side. Each slot is a model with its own
 settings and conversation; send a message to several slots to compare them.
-A slot in agent mode can read, edit and run code in the current directory.
+The REPL never changes your files: a slot in agent mode hands its message to
+the worklist as a task, which works in its own git worktree and waits for
+your review (/task, /apply).
 
 flags:
   -m, --model name     model for the first slot (default: qwen3-next:80b-a3b-instruct-q4_K_M)
-      --mode m         first slot's mode: agent (default) or chat
+      --mode m         first slot's mode: chat (default) or agent
       --ctx n          context window in tokens (default: 32768)
       --plain          line-mode REPL instead of the full-screen interface
       --resume         restore the last session's slots and conversations
-      --max-turns n    tool rounds per agent task (default: 25)
-  -s, --stream         stream agent replies in line mode
-      --diff           show a diff and ask before every file change
-      --confirm-exec   ask before running commands that aren't known to be safe
-      --auto-commit    git commit the files the agent changed when a task is done
-      --native-tools   use Ollama's tool-calling API instead of XML-style tags
   -V, --verbose        print settings on start
   -h, --help           show help
   -v, --version        show version
 
-With a task, it runs once in the first slot and exits. OLLAMA_HOST is
-respected, and AGENTS.md is added to the agent's system prompt.
+With a message, it is sent once to the first slot and the program exits.
+OLLAMA_HOST is respected.
 
 commands:
 `)
@@ -267,10 +241,11 @@ commands:
 	fmt.Print("\n" + cli.QueueHelp)
 	fmt.Print(`
 examples:
-  machinefriends --mode chat -m qwen3-coder:30b
+  machinefriends -m qwen3-coder:30b
     /fork main hot temp=1.2
     @main @hot write a haiku about goroutines
-  machinefriends "add a --verbose flag to main.go"
+  machinefriends "what does a context window of 32k mean in practice?"
+  machinefriends submit "add a --verbose flag to main.go"
   machinefriends --resume
 `)
 }

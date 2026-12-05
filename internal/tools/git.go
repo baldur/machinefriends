@@ -12,48 +12,6 @@ func inGitRepo() bool {
 	return exec.Command("git", "rev-parse", "--is-inside-work-tree").Run() == nil
 }
 
-// commitSubject turns the done summary into a git subject line.
-func commitSubject(summary, task string) string {
-	s := strings.TrimSpace(summary)
-	if s == "" {
-		s = "agent: " + strings.TrimSpace(task)
-	}
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[:i]
-	}
-	if r := []rune(s); len(r) > 72 {
-		s = string(r[:69]) + "..."
-	}
-	return s
-}
-
-// AutoCommit commits exactly the files the agent changed during a task.
-// Anything else the user has staged or modified is left alone.
-func AutoCommit(files []string, summary, task string) {
-	if len(files) == 0 {
-		return
-	}
-	if !inGitRepo() {
-		ui.Say("  %s(auto-commit skipped: not a git repository)%s\n", ui.ColorDim, ui.ColorReset)
-		return
-	}
-	if out, err := exec.Command("git", append([]string{"add", "-A", "--"}, files...)...).CombinedOutput(); err != nil {
-		ui.Say("  %sauto-commit: git add failed: %s%s\n", ui.ColorYellow, strings.TrimSpace(string(out)), ui.ColorReset)
-		return
-	}
-	subject := commitSubject(summary, task)
-	args := append([]string{"commit", "-q", "-m", subject, "-m", "Task: " + strings.TrimSpace(task), "--"}, files...)
-	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
-		if strings.Contains(string(out), "nothing to commit") || strings.Contains(string(out), "no changes added") {
-			return
-		}
-		ui.Say("  %sauto-commit failed: %s%s\n", ui.ColorYellow, strings.TrimSpace(string(out)), ui.ColorReset)
-		return
-	}
-	hash, _ := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
-	ui.Say("  %s✓ committed %s %s%s\n", ui.ColorGreen, strings.TrimSpace(string(hash)), subject, ui.ColorReset)
-}
-
 // ShowGitDiff prints the working tree status and diff, for /diff.
 func ShowGitDiff(args string) {
 	if !inGitRepo() {
@@ -92,4 +50,22 @@ func GitApply(dir, diff string) *exec.Cmd {
 	cmd := exec.Command("git", "-C", dir, "apply", "--3way", "--whitespace=nowarn")
 	cmd.Stdin = strings.NewReader(diff)
 	return cmd
+}
+
+// colorizeDiff adds terminal colours to a unified diff for display.
+func colorizeDiff(d string) string {
+	lines := strings.Split(strings.TrimSuffix(d, "\n"), "\n")
+	for k, l := range lines {
+		switch {
+		case strings.HasPrefix(l, "+++"), strings.HasPrefix(l, "---"):
+			lines[k] = ui.ColorBold + l + ui.ColorReset
+		case strings.HasPrefix(l, "@@"):
+			lines[k] = ui.ColorCyan + l + ui.ColorReset
+		case strings.HasPrefix(l, "+"):
+			lines[k] = ui.ColorGreen + l + ui.ColorReset
+		case strings.HasPrefix(l, "-"):
+			lines[k] = ui.ColorRed + l + ui.ColorReset
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
 }

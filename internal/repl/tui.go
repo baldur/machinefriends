@@ -19,7 +19,6 @@ import (
 	"github.com/baldur/machinefriends/internal/llm"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/session"
-	"github.com/baldur/machinefriends/internal/tools"
 	"github.com/baldur/machinefriends/internal/ui"
 	"github.com/baldur/machinefriends/internal/worker"
 )
@@ -44,10 +43,6 @@ type (
 		st   llm.Stats
 	}
 	slotEndMsg struct{ slot, summary string }
-	confirmMsg struct {
-		prompt string
-		reply  chan bool
-	}
 	runDoneMsg struct {
 		err  error
 		quit bool
@@ -69,11 +64,6 @@ func (u *tuiUI) SlotText(slot, s string)               { u.p.Send(slotTextMsg{sl
 func (u *tuiUI) SlotStatus(slot, s string)             { u.p.Send(slotStatusMsg{slot, s}) }
 func (u *tuiUI) SlotStats(slot string, st llm.Stats)   { u.p.Send(slotStatsMsg{slot, st}) }
 func (u *tuiUI) SlotEnd(slot, summary string)          { u.p.Send(slotEndMsg{slot, summary}) }
-func (u *tuiUI) Confirm(prompt string) bool {
-	reply := make(chan bool, 1)
-	u.p.Send(confirmMsg{strings.TrimSpace(prompt), reply})
-	return <-reply
-}
 
 const (
 	maxTranscript = 300_000 // bytes of scrollback kept per column
@@ -148,12 +138,10 @@ type tuiModel struct {
 	route       string
 	snap        []slotView
 	shared      bool
-	confirmExec bool
 	targets     []string
 	input       textinput.Model
 	busy        bool
 	cancel      context.CancelFunc
-	confirm     *confirmMsg
 	history     []string
 	histPos     int
 	width       int
@@ -164,7 +152,6 @@ type tuiModel struct {
 var (
 	barStyle  = lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("252"))
 	barAccent = lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("86")).Bold(true)
-	askStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true)
 	sepStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 )
 
@@ -210,7 +197,6 @@ func (m *tuiModel) snapshot() {
 		})
 	}
 	m.shared = m.sess.Shared
-	m.confirmExec = len(m.sess.Slots) > 0 && m.sess.Slots[0].ConfirmExec
 	m.targets = append(m.targets[:0], m.sess.Targets...)
 	m.layout()
 }
@@ -365,9 +351,6 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		p.newline()
 		p.footer = msg.summary
 		return m, nil
-	case confirmMsg:
-		m.confirm = &msg
-		return m, nil
 	case refreshMsg:
 		if !m.busy {
 			m.snapshot()
@@ -408,20 +391,6 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.confirm != nil {
-		yes := msg.String() == "y" || msg.String() == "Y"
-		answer := "no"
-		if yes {
-			answer = "yes"
-		}
-		m.printRouted(fmt.Sprintf("%s %s\n", m.confirm.prompt, answer))
-		m.confirm.reply <- yes
-		m.confirm = nil
-		if msg.Type == tea.KeyCtrlC && m.cancel != nil {
-			m.cancel()
-		}
-		return m, nil
-	}
 
 	switch msg.Type {
 	case tea.KeyCtrlC:
@@ -513,14 +482,6 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	return m, cmd
-}
-
-func (m *tuiModel) printRouted(s string) {
-	if m.route != "" {
-		m.pane(m.route).append(s)
-	} else {
-		m.console.append(s)
-	}
 }
 
 // fit truncates or pads a line to exactly w cells.
@@ -616,12 +577,6 @@ func (m *tuiModel) statusBar() string {
 	if m.shared {
 		flags = append(flags, "shared")
 	}
-	if tools.DiffMode {
-		flags = append(flags, "diff")
-	}
-	if m.confirmExec {
-		flags = append(flags, "confirm")
-	}
 	if len(flags) > 0 {
 		left += barStyle.Render("│ " + strings.Join(flags, " ") + " ")
 	}
@@ -637,8 +592,5 @@ func (m *tuiModel) statusBar() string {
 }
 
 func (m *tuiModel) inputLine() string {
-	if m.confirm != nil {
-		return askStyle.Render(m.confirm.prompt + " [y/N]")
-	}
 	return m.input.View()
 }

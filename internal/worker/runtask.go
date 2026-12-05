@@ -68,10 +68,6 @@ func (u *fileUI) SlotStats(slot string, st llm.Stats) {
 	u.write("  · " + st.Summary() + "\n")
 	u.progress("", st.PromptTokens+st.OutputTokens)
 }
-func (u *fileUI) Confirm(prompt string) bool {
-	u.write(prompt + " -> no (unattended)\n")
-	return false
-}
 
 // progress records what the task is doing, at most once a second.
 func (u *fileUI) progress(action string, tokens int) {

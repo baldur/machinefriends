@@ -3,7 +3,6 @@ package tools
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,7 +15,6 @@ import (
 	"time"
 
 	"github.com/baldur/machinefriends/internal/config"
-	"github.com/baldur/machinefriends/internal/ui"
 )
 
 const (
@@ -24,11 +22,7 @@ const (
 	maxExecChars  = 6000
 	maxSearchHits = 50
 	execTimeout   = 2 * time.Minute
-	backupDir     = config.StateDir + "/backups"
-	backupJournal = config.StateDir + "/backups/journal.json"
 )
-
-var DiffMode bool // show a diff and ask before every file change
 
 type ToolResult struct {
 	Output string
@@ -162,20 +156,10 @@ func readIfExists(rel string) (string, bool) {
 	return string(data), true
 }
 
-// commitFile writes newContent to rel after optional user confirmation,
-// recording a backup so the change can be undone.
+// commitFile writes newContent to rel.
 func commitFile(rel, oldContent string, existed bool, newContent string) ToolResult {
 	if existed && oldContent == newContent {
 		return ToolResult{fmt.Sprintf("%s unchanged (new content is identical)", rel), true}
-	}
-	if DiffMode {
-		ui.Current.Print(Indent(colorizeDiff(unifiedDiff(rel, oldContent, newContent)), "    "))
-		if !ui.Current.Confirm(fmt.Sprintf("  apply change to %s?", rel)) {
-			return Fail("the user rejected the change to %s", rel)
-		}
-	}
-	if err := recordBackup(rel, oldContent, existed); err != nil {
-		ui.Say("  %swarning: no backup for %s: %v%s\n", ui.ColorYellow, rel, err, ui.ColorReset)
 	}
 	if dir := filepath.Dir(rel); dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -287,77 +271,6 @@ func closestLines(lines, want []string) []string {
 		out = append(out, fmt.Sprintf("%5d  %s", c.line+1, strings.TrimRight(lines[c.line], "\r\n")))
 	}
 	return out
-}
-
-// --- backups / undo ---
-
-type backupEntry struct {
-	Path    string `json:"path"`
-	Backup  string `json:"backup,omitempty"`
-	Existed bool   `json:"existed"`
-	Time    string `json:"time"`
-}
-
-func loadJournal() []backupEntry {
-	var entries []backupEntry
-	if data, err := os.ReadFile(backupJournal); err == nil {
-		json.Unmarshal(data, &entries)
-	}
-	return entries
-}
-
-func saveJournal(entries []backupEntry) error {
-	data, err := json.MarshalIndent(entries, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(backupJournal, data, 0644)
-}
-
-func recordBackup(rel, oldContent string, existed bool) error {
-	if err := config.EnsureStateDir(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(backupDir, 0755); err != nil {
-		return err
-	}
-	e := backupEntry{Path: rel, Existed: existed, Time: time.Now().Format(time.RFC3339)}
-	if existed {
-		name := fmt.Sprintf("%d-%s", time.Now().UnixNano(), strings.ReplaceAll(rel, string(filepath.Separator), "__"))
-		e.Backup = filepath.Join(backupDir, name)
-		if err := os.WriteFile(e.Backup, []byte(oldContent), 0644); err != nil {
-			return err
-		}
-	}
-	return saveJournal(append(loadJournal(), e))
-}
-
-// UndoLast reverts the most recent file change made by the agent.
-func UndoLast() string {
-	entries := loadJournal()
-	if len(entries) == 0 {
-		return "nothing to undo"
-	}
-	e := entries[len(entries)-1]
-	if e.Existed {
-		data, err := os.ReadFile(e.Backup)
-		if err != nil {
-			return fmt.Sprintf("cannot read backup %s: %v", e.Backup, err)
-		}
-		if err := os.WriteFile(e.Path, data, 0644); err != nil {
-			return fmt.Sprintf("cannot restore %s: %v", e.Path, err)
-		}
-		os.Remove(e.Backup)
-	} else if err := os.Remove(e.Path); err != nil && !os.IsNotExist(err) {
-		return fmt.Sprintf("cannot remove %s: %v", e.Path, err)
-	}
-	if err := saveJournal(entries[:len(entries)-1]); err != nil {
-		return fmt.Sprintf("undo applied but journal not saved: %v", err)
-	}
-	if e.Existed {
-		return fmt.Sprintf("restored %s (%d more undo steps)", e.Path, len(entries)-1)
-	}
-	return fmt.Sprintf("removed %s, which the agent created (%d more undo steps)", e.Path, len(entries)-1)
 }
 
 // --- list / search / exec ---
@@ -486,37 +399,12 @@ func runArgv(ctx context.Context, argv []string) ToolResult {
 	return ToolResult{output + "\n[exit 0]", true}
 }
 
-// SafeCommands may run without asking when --confirm-exec is on. A command
-// only counts as safe if it starts with one of these and uses no shell
-// operators, so "ls && rm -rf ~" still needs confirmation.
+// SafeCommands are the command prefixes every unattended task may run (see
+// UnattendedCommand); projects and the config can add more.
 var SafeCommands = []string{
 	"go build", "go test", "go vet", "go doc", "go list", "go version",
 	"gofmt -l", "gofmt -d", "ls", "cat", "head", "tail", "wc", "pwd",
 	"git status", "git diff", "git log", "git show",
-}
-
-func IsSafeCommand(cmd string) bool {
-	if strings.ContainsAny(cmd, ";&|`$<>()\n\\") {
-		return false
-	}
-	fields := strings.Fields(cmd)
-	for _, s := range SafeCommands {
-		sf := strings.Fields(s)
-		if len(fields) < len(sf) {
-			continue
-		}
-		match := true
-		for i := range sf {
-			if fields[i] != sf[i] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
-		}
-	}
-	return false
 }
 
 // SplitArgs splits a command line into words like a shell does for quotes

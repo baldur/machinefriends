@@ -133,7 +133,7 @@ func TestAgentSlotsCompareThroughTheQueue(t *testing.T) {
 	if err := sess.Send(context.Background(), "@all fix it"); err != nil {
 		t.Fatal(err)
 	}
-	tasks, _ := queue.ListTasks()
+	tasks, _ := queue.List()
 	if len(tasks) != 2 || tasks[0].Group == "" || tasks[0].Group != tasks[1].Group {
 		t.Fatalf("one queued task per agent slot, same group: %+v", tasks)
 	}

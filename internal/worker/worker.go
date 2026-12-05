@@ -173,7 +173,7 @@ func (w *Worker) reap(id string, pid int) {
 
 // schedule makes one round of decisions and returns how many tasks started.
 func (w *Worker) schedule(cfg config.Config, m MachineState) int {
-	tasks, err := queue.ListTasks()
+	tasks, err := queue.List()
 	if err != nil {
 		w.logf("queue: %v", err)
 		return 0
@@ -241,7 +241,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 	w.unloadIfNeeded(m)
 
 	if w.enqueueStanding(cfg, tasks) > 0 {
-		tasks, _ = queue.ListTasks()
+		tasks, _ = queue.List()
 		byID = map[string]*queue.Task{}
 		for _, t := range tasks {
 			byID[t.ID] = t

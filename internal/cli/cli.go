@@ -244,7 +244,7 @@ func TaskLine(t *queue.Task) string {
 
 // VisibleTasks returns unfinished tasks and ones finished in the last day.
 func VisibleTasks(all bool) []*queue.Task {
-	tasks, _ := queue.ListTasks()
+	tasks, _ := queue.List()
 	var out []*queue.Task
 	for _, t := range tasks {
 		if all || !t.Finished() || time.Since(t.Updated) < 24*time.Hour {
@@ -555,7 +555,7 @@ func statusText() string {
 	fmt.Fprintf(&b, "machine: %s%s%s\n", color, m, ui.ColorReset)
 	fmt.Fprintf(&b, "cloud budget: %s of %s spent today\n", llm.FormatUSD(llm.SpentToday()), llm.FormatUSD(cfg.Bedrock.DailyBudgetUSD))
 	counts := map[string]int{}
-	tasks, _ := queue.ListTasks()
+	tasks, _ := queue.List()
 	for _, t := range tasks {
 		counts[t.Status]++
 	}

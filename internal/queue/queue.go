@@ -207,7 +207,7 @@ func Find(ref string) (*Task, error) {
 	if t, err := Read(ref); err == nil {
 		return t, nil
 	}
-	tasks, err := ListTasks()
+	tasks, err := List()
 	if err != nil {
 		return nil, err
 	}
@@ -226,8 +226,8 @@ func Find(ref string) (*Task, error) {
 	return nil, fmt.Errorf("%q matches %d tasks; use more of the ID", ref, len(match))
 }
 
-// ListTasks returns all tasks, newest first.
-func ListTasks() ([]*Task, error) {
+// List returns all tasks, newest first.
+func List() ([]*Task, error) {
 	entries, err := os.ReadDir(queueDir())
 	if err != nil {
 		if os.IsNotExist(err) {

@@ -58,7 +58,7 @@ func (s *Session) AddSlot(name, model string, template *agent.Agent, settings []
 		return nil, fmt.Errorf("a slot called %q already exists", name)
 	}
 	a := &agent.Agent{Name: name, Model: model, Mode: "chat", NumCtx: template.NumCtx, MaxTurns: template.MaxTurns,
-		Stream: true, Native: template.Native, ConfirmExec: template.ConfirmExec, AutoCommit: template.AutoCommit,
+		Stream: true, Native: template.Native,
 		Options: map[string]any{}}
 	a.Reset()
 	if err := agent.ApplySettings(a, settings); err != nil {
@@ -168,10 +168,10 @@ func (s *Session) Send(ctx context.Context, line string) error {
 		return errors.New("no target slots (see /use)")
 	}
 
-	// Several targets including agent slots: the agent slots' work goes to
-	// the worklist, one task per slot, each in its own worktree, so they
-	// can't trip over each other's files. Chat slots answer here as usual.
-	if len(targets) > 1 {
+	// The REPL never changes files itself. An agent slot's message becomes a
+	// task on the worklist, pinned to that slot's model, worked on in its own
+	// worktree and left on a branch for review. Chat slots answer here.
+	{
 		var chats []*agent.Agent
 		var agents []*agent.Agent
 		for _, a := range targets {
@@ -192,20 +192,6 @@ func (s *Session) Send(ctx context.Context, line string) error {
 			}
 		}
 	}
-	if len(targets) == 1 && targets[0].Mode == "agent" {
-		a := targets[0]
-		ui.Current.Route(a.Name)
-		ui.Current.SlotBegin(a.Name, agent.Header(a), text)
-		err := a.Run(ctx, text)
-		if errors.Is(err, agent.ErrMaxTurns) {
-			err = nil // already reported in the slot; "continue" resumes
-		}
-		ui.Current.SlotEnd(a.Name, endSummary(a.LastStats, err))
-		ui.Current.Route("")
-		s.Save()
-		return err
-	}
-
 	if s.Shared {
 		s.Mu.Lock()
 		s.Log = append(s.Log, SharedEntry{From: "user", Content: text})
@@ -247,7 +233,7 @@ func queueAgentCompare(agents []*agent.Agent, text string) error {
 	cwd, _ := os.Getwd()
 	root, err := queue.GitRoot(cwd)
 	if err != nil {
-		return fmt.Errorf("agent slots compare by queueing tasks, which needs a git repository here: %w", err)
+		return fmt.Errorf("an agent slot's work is queued as a task, which needs a git repository here: %w", err)
 	}
 	group := queue.NewTaskID()
 	for _, a := range agents {
@@ -390,7 +376,7 @@ func (s *Session) Save() error {
 }
 
 // Load restores slots and conversations; template supplies the flags that
-// aren't saved (native tools, confirm-exec, ...).
+// aren't saved (native tools, max turns, ...).
 func (s *Session) Load(template *agent.Agent) error {
 	data, err := os.ReadFile(config.SessionPath)
 	if err != nil {
@@ -406,8 +392,7 @@ func (s *Session) Load(template *agent.Agent) error {
 	var slots []*agent.Agent
 	for _, ss := range in.Slots {
 		a := &agent.Agent{Name: ss.Name, Model: ss.Model, Mode: ss.Mode, System: ss.System, NumCtx: ss.NumCtx,
-			Options: ss.Options, MaxTurns: template.MaxTurns, Stream: template.Stream, Native: template.Native,
-			ConfirmExec: template.ConfirmExec, AutoCommit: template.AutoCommit}
+			Options: ss.Options, MaxTurns: template.MaxTurns, Stream: template.Stream, Native: template.Native}
 		if a.Options == nil {
 			a.Options = map[string]any{}
 		}

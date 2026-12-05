@@ -1,8 +1,7 @@
 # MachineFriends
 
 A terminal workbench for local models ([Ollama](https://ollama.com)), with
-Amazon Bedrock for when local isn't enough. It was bootstrapped by local models
-writing their own tool, as an experiment in how far they can be pushed.
+Amazon Bedrock for when local isn't enough.
 
 It has two halves:
 
@@ -11,7 +10,8 @@ It has two halves:
   speed are always visible.
   - Send the same message to several models, or to one model with different
     parameters, and compare the replies.
-  - A slot in agent mode reads, edits and runs code in the current directory.
+  - The REPL never changes your files. A message to a slot in agent mode
+    becomes a worklist task instead.
 - **The worklist.** Any project on the machine can queue a task. A background
   worker decides when and where each task runs:
   - **Local** when the Mac is free. It pauses when you're using the Mac, a
@@ -54,8 +54,8 @@ machinefriends apply <id>            # take a finished task's change
   budget, privacy and safety, per-project settings.
 - [docs/nightshift.md](docs/nightshift.md): an example of an existing overnight
   agent setup scheduled through the worklist.
-- [AGENTS.md](AGENTS.md): code layout (packages under `internal/`) and rules
-  for models working on this repository.
+- [AGENTS.md](AGENTS.md): code layout (packages under `internal/`) and
+  conventions for working on this code.
 
 Unattended tasks run in git worktrees with a command allowlist. That is **not a
 sandbox**: see the safety section of the worklist docs.

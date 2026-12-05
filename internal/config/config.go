@@ -122,6 +122,7 @@ func Default() Config {
 		{Name: "cloud-coder", Model: "bedrock:qwen.qwen3-coder-30b-a3b-v1:0", Strength: 2, Ctx: 32768},
 		{Name: "cloud-next", Model: "bedrock:qwen.qwen3-next-80b-a3b", Strength: 3, Ctx: 32768},
 		{Name: "cloud-devstral", Model: "bedrock:mistral.devstral-2-123b", Strength: 4, Ctx: 65536},
+		{Name: "cloud-sonnet", Model: "bedrock:anthropic.claude-3-5-sonnet-20241022-v2:0", Strength: 5, Ctx: 200000},
 		// Claude models are left out: on Bedrock they need Anthropic's use-case
 		// form approved first. Their prices stay below for anyone who adds them.
 	}
@@ -142,6 +143,7 @@ func Default() Config {
 		// the price list API: conservative estimates, check your bill.
 		"eu.anthropic.claude-haiku-4-5-20251001-v1:0": {1.10, 5.50, true},
 		"eu.anthropic.claude-sonnet-4-6":              {3.30, 16.50, true},
+		"anthropic.claude-3-5-sonnet-20241022-v2:0":   {3.00, 15.00, true},
 	}
 	c.Busy = BusyConfig{
 		PauseOnHeavyApps: true,

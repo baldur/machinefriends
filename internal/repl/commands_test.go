@@ -70,14 +70,4 @@ func TestTUIModel(t *testing.T) {
 	if m.busy || len(m.targets) != 1 || m.targets[0] != "hot" || !strings.Contains(c.String(), "messages go to: hot") {
 		t.Errorf("command did not run: busy=%v targets=%v", m.busy, m.targets)
 	}
-
-	reply := make(chan bool, 1)
-	m.Update(confirmMsg{"apply?", reply})
-	if !strings.Contains(m.View(), "apply? [y/N]") {
-		t.Error("confirm prompt should show")
-	}
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
-	if !<-reply {
-		t.Error("y should confirm")
-	}
 }

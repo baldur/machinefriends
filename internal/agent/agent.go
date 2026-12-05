@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"sort"
 	"strings"
 	"time"
 
@@ -19,7 +18,8 @@ import (
 )
 
 // Tag examples are indented on purpose: closing tags at column 0 mark the end
-// of a block, so the agent can safely write or edit this file itself.
+// of a block, so a file that contains tags (like this one) can still be
+// written with them.
 const tagProtocol = `TOOLS - use these tags exactly. Put each closing tag at the start of its own line.
 
   <list path="."/>                         list a directory (here: the current one)
@@ -69,7 +69,7 @@ const (
 // listing stays current.
 func buildSystemPrompt(native bool) string {
 	var b strings.Builder
-	b.WriteString("You are a coding agent working in the user's current directory, with file and shell access.\n\n")
+	b.WriteString("You are a coding agent working in a project directory, with file and shell access.\n\n")
 	if native {
 		b.WriteString("Use the provided tools (list, read, search, exec, edit, write, done) to do the work.\n\n")
 		fmt.Fprintf(&b, rulesTemplate, "You may call several tools at once. You only see results after they all run, so if a step depends on a result, wait for it. Never invent tool results.")
@@ -106,20 +106,18 @@ func EnvironmentInfo() string {
 // Agent is one slot: a model with its own settings and conversation. In
 // "agent" mode it uses the coding tools; in "chat" mode it just talks.
 type Agent struct {
-	Name        string
-	Model       string
-	Mode        string         // "agent" or "chat"
-	System      string         // chat-mode system prompt ("" = the model's own default)
-	NumCtx      int            // context window sent as num_ctx
-	Options     map[string]any // sampling options set by the user (temperature, ...)
-	MaxTurns    int
-	Stream      bool // agent mode: stream replies as they are generated
-	Native      bool // agent mode: Ollama's tools API instead of XML-style tags
-	ConfirmExec bool // ask before running commands that aren't known safe
-	AutoCommit  bool // git commit the changed files when a task is done
-	Messages    []llm.Message
-	LastStats   llm.Stats
-	Seen        map[string]bool // files read or written in this conversation
+	Name      string
+	Model     string
+	Mode      string         // "agent" or "chat"
+	System    string         // chat-mode system prompt ("" = the model's own default)
+	NumCtx    int            // context window sent as num_ctx
+	Options   map[string]any // sampling options set by the user (temperature, ...)
+	MaxTurns  int
+	Stream    bool // agent mode: stream replies as they are generated
+	Native    bool // agent mode: Ollama's tools API instead of XML-style tags
+	Messages  []llm.Message
+	LastStats llm.Stats
+	Seen      map[string]bool // files read or written in this conversation
 
 	// Unattended work (queued tasks). All optional.
 	Unattended  bool                                     // nobody is watching: nudge instead of waiting for the user
@@ -185,7 +183,6 @@ func (a *Agent) Run(ctx context.Context, instruction string) error {
 	if instruction != "" {
 		a.Add(llm.Message{Role: "user", Content: instruction})
 	}
-	changed := map[string]bool{} // for --auto-commit
 	idle := 0                    // replies in a row without tools (unattended)
 	lastReply, repeats := "", 0  // loop detection
 
@@ -282,7 +279,6 @@ func (a *Agent) Run(ctx context.Context, instruction string) error {
 			}
 			if act.Kind == "write" || act.Kind == "edit" {
 				if rel, err := tools.ResolvePath(act.Path); err == nil {
-					changed[rel] = true
 					if strings.HasSuffix(rel, ".go") {
 						goChanged = append(goChanged, rel)
 					}
@@ -334,14 +330,6 @@ func (a *Agent) Run(ctx context.Context, instruction string) error {
 		if finished {
 			a.DoneSummary = done.Content
 			ui.Say("  %s✓ %s%s\n", ui.ColorGreen, done.Content, ui.ColorReset)
-			if a.AutoCommit {
-				files := make([]string, 0, len(changed))
-				for f := range changed {
-					files = append(files, f)
-				}
-				sort.Strings(files)
-				tools.AutoCommit(files, done.Content, instruction)
-			}
 			return nil
 		}
 	}
@@ -467,10 +455,6 @@ func (a *Agent) execute(ctx context.Context, act Action) (string, tools.ToolResu
 				r = tools.Fail("refused: %s", why)
 				break
 			}
-		}
-		if a.ConfirmExec && !tools.IsSafeCommand(act.Cmd) && !ui.Current.Confirm("  run this command?") {
-			r = tools.Fail("the user declined to run this command")
-			break
 		}
 		ui.Current.SlotStatus(a.Name, "running: "+FirstLine(act.Cmd))
 		if a.ExecArgv {

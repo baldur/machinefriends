@@ -172,24 +172,6 @@ func TestReadBeforeChange(t *testing.T) {
 	}
 }
 
-func TestConfirmExec(t *testing.T) {
-	t.Chdir(t.TempDir())
-	c := testkit.UseCapture(t)
-	a := NewAgent("m", 8000)
-	a.ConfirmExec = true
-	ctx := context.Background()
-
-	if _, r := a.execute(ctx, Action{Kind: "exec", Cmd: "ls"}); !r.OK || len(c.Prompts) != 0 {
-		t.Errorf("safe command should run without asking: %+v %v", r, c.Prompts)
-	}
-	if _, r := a.execute(ctx, Action{Kind: "exec", Cmd: "touch made.txt"}); r.OK || len(c.Prompts) != 1 {
-		t.Errorf("unsafe command should ask, and fail when declined: %+v", r)
-	}
-	if _, err := os.Stat("made.txt"); err == nil {
-		t.Error("declined command must not run")
-	}
-}
-
 func TestTrimContext(t *testing.T) {
 	a := NewAgent("m", 4000)
 	a.Messages = append(a.Messages, llm.Message{Role: "user", Content: "do the thing"})
@@ -225,6 +207,25 @@ func TestActionFromCall(t *testing.T) {
 	tc.Function.Arguments = map[string]any{"command": "go test ./..."}
 	if a := actionFromCall(tc); a.Cmd != "go test ./..." {
 		t.Errorf("got %+v", a)
+	}
+}
+
+func TestRunTagModeEndToEnd(t *testing.T) {
+	t.Chdir(t.TempDir())
+	testkit.UseCapture(t)
+	f := testkit.StartFake(t, "fake",
+		llm.Message{Role: "assistant", Content: "<list path=\".\"/>"},
+		llm.Message{Role: "assistant", Content: "<write path=\"hi.txt\">\nhello\n</write>\n<done>\nwrote hi.txt\n</done>"},
+	)
+	a := NewAgent("fake", 8000)
+	if err := a.Run(context.Background(), "make hi.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile("hi.txt"); string(b) != "hello\n" {
+		t.Errorf("hi.txt = %q", b)
+	}
+	if len(f.Requests) != 2 {
+		t.Errorf("expected 2 model calls, got %d", len(f.Requests))
 	}
 }
 

@@ -140,7 +140,7 @@ func TestUnattendedCommandsRunWithoutAShell(t *testing.T) {
 
 func mustOnlyTask(t *testing.T) *queue.Task {
 	t.Helper()
-	tasks, _ := queue.ListTasks()
+	tasks, _ := queue.List()
 	if len(tasks) != 1 {
 		t.Fatalf("want one task, have %d", len(tasks))
 	}
@@ -308,7 +308,7 @@ func TestStandingOrders(t *testing.T) {
 	if n := w.enqueueStanding(cfg, nil); n != 1 {
 		t.Fatalf("one enabled order is due, queued %d", n)
 	}
-	tasks, _ := queue.ListTasks()
+	tasks, _ := queue.List()
 	got := tasks[0]
 	home, _ := os.UserHomeDir()
 	if got.Kind != queue.KindCommand || got.Group != "standing:nightly" || got.Priority != -10 || got.Project != home+"/somewhere" {
@@ -318,7 +318,7 @@ func TestStandingOrders(t *testing.T) {
 		t.Error("no second task while the first is unfinished")
 	}
 	queue.Update(got.ID, func(t *queue.Task) error { t.Status = queue.StatusDone; return nil })
-	tasks, _ = queue.ListTasks()
+	tasks, _ = queue.List()
 	if n := w.enqueueStanding(cfg, tasks); n != 0 {
 		t.Error("not again before the interval has passed")
 	}

@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"strings"
@@ -21,7 +20,6 @@ import (
 // slot an agent is running in, see Route) or belongs to a slot (Slot*).
 type UI interface {
 	Print(s string)                        // general output
-	Confirm(prompt string) bool            // ask a yes/no question
 	Route(slot string)                     // send Print output to this slot's column ("" = console)
 	SlotBegin(slot, header, prompt string) // a new message was sent to this slot
 	SlotText(slot, s string)               // reply text (streamed)
@@ -42,7 +40,6 @@ func Say(format string, args ...any) {
 type plainUI struct {
 	mu          sync.Mutex
 	line        *liner.State
-	stdin       *bufio.Reader
 	tty         bool
 	statusShown bool
 	route       string
@@ -61,7 +58,6 @@ type pendingReply struct {
 func NewPlainUI(line *liner.State) *plainUI {
 	return &plainUI{
 		line:    line,
-		stdin:   bufio.NewReader(os.Stdin),
 		tty:     isatty.IsTerminal(os.Stdout.Fd()),
 		pending: map[string]*pendingReply{},
 	}
@@ -173,26 +169,4 @@ func (u *plainUI) SlotEnd(slot, summary string) {
 		}
 		u.out("\n" + p.summary + "\n")
 	}
-}
-
-func (u *plainUI) Confirm(prompt string) bool {
-	u.mu.Lock()
-	u.clearStatus()
-	u.mu.Unlock()
-	var answer string
-	if u.line != nil {
-		a, err := u.line.Prompt(prompt + " [y/N] ")
-		if err != nil {
-			return false
-		}
-		answer = a
-	} else {
-		fmt.Print(prompt + " [y/N] ")
-		answer, _ = u.stdin.ReadString('\n')
-	}
-	switch strings.ToLower(strings.TrimSpace(answer)) {
-	case "y", "yes":
-		return true
-	}
-	return false
 }
