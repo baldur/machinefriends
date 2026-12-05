@@ -42,15 +42,54 @@ const (
 	KindCommand = "command" // run a command (e.g. a nightshift job) when the machine is free
 )
 
+// Pipeline stages. A task (other than a command) goes through them in
+// order, one task process per stage, so the worker can pick a fitting model
+// for each: understand (write a contract), confirm (another model agrees it
+// is the task), execute (do it), evaluate (another model judges the result
+// against the contract; it may send it back to execute).
+const (
+	StageUnderstand = "understand"
+	StageConfirm    = "confirm"
+	StageExecute    = "execute"
+	StageEvaluate   = "evaluate"
+)
+
+// Verdicts on a finished task.
+const (
+	VerdictAccepted  = "accepted"
+	VerdictRejected  = "rejected"
+	VerdictUncertain = "uncertain"
+)
+
+// Contract is what the understanding model says the task is. Every later
+// stage works against it: the confirmer checks it, the executor produces its
+// output, the evaluator judges the result by its success criteria.
+type Contract struct {
+	Goal    string   `json:"goal"`
+	Output  string   `json:"output,omitempty"`  // what the result looks like
+	Success []string `json:"success,omitempty"` // criteria the evaluator checks
+	Needs   []string `json:"needs,omitempty"`   // capabilities, e.g. "vision"
+}
+
+// Review is one evaluation of a result.
+type Review struct {
+	Model    string   `json:"model"`
+	Verdict  string   `json:"verdict"` // accept, revise, reject
+	Summary  string   `json:"summary,omitempty"`
+	Problems []string `json:"problems,omitempty"`
+}
+
 type Attempt struct {
-	Model   string    `json:"model"`
-	Started time.Time `json:"started"`
-	Ended   time.Time `json:"ended,omitempty"`
-	Outcome string    `json:"outcome,omitempty"` // done, review, escalate, split, clarify, paused, stuck, failed, crashed, cancelled, budget
-	Summary string    `json:"summary,omitempty"`
-	InTok   int       `json:"in_tokens,omitempty"`
-	OutTok  int       `json:"out_tokens,omitempty"`
-	Cost    float64   `json:"cost,omitempty"`
+	Model   string         `json:"model"`
+	Role    string         `json:"role,omitempty"`    // the stage this attempt ran
+	Options map[string]any `json:"options,omitempty"` // sampling options it used
+	Started time.Time      `json:"started"`
+	Ended   time.Time      `json:"ended,omitempty"`
+	Outcome string         `json:"outcome,omitempty"` // done, review, escalate, split, clarify, paused, stuck, failed, crashed, cancelled, budget
+	Summary string         `json:"summary,omitempty"`
+	InTok   int            `json:"in_tokens,omitempty"`
+	OutTok  int            `json:"out_tokens,omitempty"`
+	Cost    float64        `json:"cost,omitempty"`
 }
 
 type Progress struct {
@@ -88,6 +127,35 @@ type Task struct {
 	Branch      string    `json:"branch,omitempty"`
 	Base        string    `json:"base,omitempty"`        // commit the branch started from
 	CloudAfter  time.Time `json:"cloud_after,omitempty"` // no cloud models before this (budget reached)
+
+	// The pipeline (see the Stage constants).
+	Stage         string                    `json:"stage,omitempty"`
+	Rigor         string                    `json:"rigor,omitempty"`    // "quick" skips confirm; "" or "standard"
+	Settings      map[string]map[string]any `json:"settings,omitempty"` // per-role sampling options, e.g. execute: temperature
+	Contract      *Contract                 `json:"contract,omitempty"`
+	Understood    string                    `json:"understood_by,omitempty"`  // model that wrote the contract
+	Confirmed     string                    `json:"confirmed_by,omitempty"`   // model that agreed with it
+	Executor      string                    `json:"executed_by,omitempty"`    // model that produced the current result
+	Rounds        map[string]int            `json:"rounds,omitempty"`         // retries per stage (confirm, revise)
+	Feedback      string                    `json:"feedback,omitempty"`       // the evaluator's notes for the next execution
+	Objection     string                    `json:"objection,omitempty"`      // why the confirmer disagreed with the last contract
+	UnderstandMin int                       `json:"understand_min,omitempty"` // strength needed to write the contract
+	Checks        string                    `json:"checks,omitempty"`         // "passed", "none" (code tasks)
+	Reviews       []Review                  `json:"reviews,omitempty"`
+	Verdict       string                    `json:"verdict,omitempty"`
+	Confidence    float64                   `json:"confidence,omitempty"`
+	Evidence      []string                  `json:"evidence,omitempty"`
+}
+
+// CurrentStage is the stage the task runs next.
+func (t *Task) CurrentStage() string {
+	switch {
+	case t.Stage != "":
+		return t.Stage
+	case t.Kind == KindCommand || t.Assessed:
+		return StageExecute
+	}
+	return StageUnderstand
 }
 
 func (t *Task) LastAttempt() *Attempt {

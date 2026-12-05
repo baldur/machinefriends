@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -366,6 +367,21 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	budgetLeft := spent < cfg.Bedrock.DailyBudgetUSD*0.95
 	minS := max(1, t.MinStrength)
 
+	// Each stage has its own needs. Understanding may need a stronger model
+	// than usual after a dispute; checking roles must be at least as strong
+	// as the model they check and preferably independent of it. A pin
+	// (--model) is for the execution.
+	stage := t.CurrentStage()
+	avoid := ""
+	switch stage {
+	case queue.StageUnderstand:
+		minS = max(minS, t.UnderstandMin)
+	case queue.StageConfirm:
+		minS, avoid = max(1, strengthOf(cfg, t.Understood)), t.Understood
+	case queue.StageEvaluate:
+		minS, avoid = max(1, strengthOf(cfg, t.Executor)), t.Executor
+	}
+
 	var locals, clouds []config.ModelSpec
 	health := loadHealth()
 	var downNotes []string
@@ -377,7 +393,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 		return true
 	}
 	pinned, pinOK := config.ModelSpec{}, false
-	if t.Model != "" {
+	if t.Model != "" && stage == queue.StageExecute {
 		if pinned, pinOK = cfg.Spec(t.Model); !pinOK {
 			pinned, pinOK = config.ModelSpec{Name: t.Model, Model: t.Model, Strength: minS, Ctx: 32768}, true
 		}
@@ -410,8 +426,15 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 			return pi.OutputPerM < pj.OutputPerM
 		})
 	}
+	sortByIndependence(locals, avoid, cfg)
+	sortByIndependence(clouds, avoid, cfg)
 
 	if len(locals) > 0 && !m.Busy && localFree {
+		// A checker that would be the very model it checks: an independent
+		// cloud model is worth its small cost, when allowed.
+		if avoid != "" && locals[0].Name == avoid && len(clouds) > 0 && clouds[0].Name != avoid && cloudOK && budgetLeft && cloudFree {
+			return &clouds[0], "", ""
+		}
 		return &locals[0], "", ""
 	}
 
@@ -558,6 +581,7 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 // finishSplit closes a split task when all its parts are finished.
 func (w *Worker) finishSplit(t *queue.Task, byID map[string]*queue.Task) {
 	var last *queue.Task
+	var parts []*queue.Task
 	for _, id := range t.Children {
 		c := byID[id]
 		if c == nil {
@@ -566,6 +590,7 @@ func (w *Worker) finishSplit(t *queue.Task, byID map[string]*queue.Task) {
 		switch c.Status {
 		case queue.StatusReview, queue.StatusDone:
 			last = c
+			parts = append(parts, c)
 		case queue.StatusFailed, queue.StatusBlocked, queue.StatusCancelled:
 			w.SetNote(t, queue.StatusFailed, "part "+c.ID+" ended "+c.Status+": "+c.Note)
 			return
@@ -579,9 +604,31 @@ func (w *Worker) finishSplit(t *queue.Task, byID map[string]*queue.Task) {
 			t.Status, t.Branch, t.Base = queue.StatusReview, last.Branch, ""
 			t.Result = "all parts finished; branch " + last.Branch + " has the combined work"
 		}
+		splitVerdict(t, parts)
 		return nil
 	})
 	w.logf("split task %s finished", t.ID)
+}
+
+// splitVerdict sums up the parts: the task is only as trustworthy as its
+// weakest part.
+func splitVerdict(t *queue.Task, parts []*queue.Task) {
+	t.Verdict, t.Confidence, t.Evidence = queue.VerdictAccepted, 1, nil
+	for _, p := range parts {
+		switch {
+		case p.Verdict == queue.VerdictUncertain || p.Verdict == "":
+			t.Verdict = queue.VerdictUncertain
+		}
+		c := p.Confidence
+		if p.Verdict == "" {
+			c = 0.4
+		}
+		t.Confidence = min(t.Confidence, c)
+		t.Evidence = append(t.Evidence, fmt.Sprintf("part %s: %s (%.2f)", p.ID, cmp.Or(p.Verdict, "no verdict"), c))
+	}
+	if len(parts) == 0 {
+		t.Verdict, t.Confidence = queue.VerdictUncertain, 0.4
+	}
 }
 
 // unloadIfNeeded frees memory for whatever made the machine busy: once no

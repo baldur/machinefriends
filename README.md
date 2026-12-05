@@ -21,11 +21,16 @@ It has two halves:
   - **Local** when the Mac is free. It pauses when you're using the Mac, a
     video editor is open, it's on battery or memory is short.
   - **Cloud** when the queue backs up.
-  - **On a stronger model** when a task turns out too hard. Models are asked
-    to split, escalate or ask a question rather than overreach, and a task only
-    counts as done when the project's checks pass.
+  - **On a stronger model** when a task turns out too hard.
 
-  Results wait on a branch for your review; nothing is merged for you.
+  Each task goes through **understand → confirm → execute → evaluate**: one
+  model writes a contract for the task, a second agrees it is the task,
+  another does it, and an independent one judges the result (sending it back
+  or rejecting it when needed). Each role has its own sampling settings. The
+  task ends with a **verdict, a confidence and the evidence**, also as JSON
+  with exit codes (`submit --wait --json`), so a person or another agent can
+  act on it. Code results wait on a branch for your review; nothing is merged
+  for you.
 
 ## Install
 

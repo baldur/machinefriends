@@ -2,6 +2,7 @@ package repl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -67,7 +68,8 @@ func init() {
 // queueCmd adapts a queue subcommand to a slash command.
 func queueCmd(fn func(args []string) error) func(*session.Session, []string) bool {
 	return func(_ *session.Session, args []string) bool {
-		if err := fn(args); err != nil {
+		var exit cli.ExitError
+		if err := fn(args); err != nil && !errors.As(err, &exit) { // an exit code is the task's outcome, already shown
 			errorf("%v", err)
 		}
 		return false

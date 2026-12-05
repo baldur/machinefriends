@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	version     = "0.6.0"
+	version     = "0.7.0"
 	historyFile = config.StateDir + "/repl_history"
 )
 
@@ -32,6 +32,10 @@ func Main() {
 	if len(os.Args) > 1 {
 		if fn, ok := cli.Subcommands[os.Args[1]]; ok {
 			if err := fn(os.Args[2:]); err != nil {
+				var exit cli.ExitError
+				if errors.As(err, &exit) {
+					os.Exit(exit.Code) // the task's outcome, already printed
+				}
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
 				os.Exit(1)
 			}

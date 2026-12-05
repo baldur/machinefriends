@@ -65,9 +65,34 @@ func TestChooseModel(t *testing.T) {
 	if _, status, _ := pick(impossible, free, 1, true, 0); status != queue.StatusBlocked {
 		t.Errorf("nothing is strength 6: want blocked, got %q", status)
 	}
-	pinned := &queue.Task{Kind: queue.KindAgent, Model: "big", Created: time.Now()}
+	pinned := &queue.Task{Kind: queue.KindAgent, Model: "big", Stage: queue.StageExecute, Created: time.Now()}
 	if name, _, _ := pick(pinned, free, 1, true, 0); name != "big" {
 		t.Errorf("a pinned model should be used, got %q", name)
+	}
+	pinned.Stage = queue.StageUnderstand
+	if name, _, _ := pick(pinned, free, 1, true, 0); name != "small" {
+		t.Errorf("a pin is for the execution; understanding uses the usual choice, got %q", name)
+	}
+	// Checking roles: at least as strong as what they check, and not the same model.
+	judge := &queue.Task{Kind: queue.KindAgent, Stage: queue.StageEvaluate, Executor: "small", Created: time.Now()}
+	if name, _, _ := pick(judge, free, 1, true, 0); name != "big" {
+		t.Errorf("the evaluator should be another local model, got %q", name)
+	}
+	judge.Executor = "big"
+	if name, _, _ := pick(judge, free, 1, true, 0); name != "cloud-strong" {
+		t.Errorf("with no other local model strong enough, an independent cloud model judges, got %q", name)
+	}
+	judge.Cloud = "never"
+	if name, _, _ := pick(judge, free, 1, true, 0); name != "big" {
+		t.Errorf("a local-only task is judged by the same model rather than not at all, got %q", name)
+	}
+	confirm := &queue.Task{Kind: queue.KindAgent, Stage: queue.StageConfirm, Understood: "small", Created: time.Now()}
+	if name, _, _ := pick(confirm, free, 1, true, 0); name != "big" {
+		t.Errorf("the confirmer should not be the model that wrote the contract, got %q", name)
+	}
+	disputed := &queue.Task{Kind: queue.KindAgent, Stage: queue.StageUnderstand, UnderstandMin: 3, Created: time.Now()}
+	if name, _, _ := pick(disputed, free, 1, true, 0); name != "big" {
+		t.Errorf("after a dispute a stronger model writes the contract, got %q", name)
 	}
 	cmd := &queue.Task{Kind: queue.KindCommand, Created: time.Now()}
 	if name, _, _ := pick(cmd, busy, 10, true, 0); name != "" {
@@ -110,19 +135,23 @@ func TestApplyOutcome(t *testing.T) {
 	}
 }
 
-func TestParseAssessment(t *testing.T) {
-	d := parseAssessment("Sure! ```json\n{\"decision\": \"split\", \"confidence\": 0.8, \"reason\": \"big\", \"subtasks\": [\"a\", \"b\"]}\n```")
+func TestParseUnderstanding(t *testing.T) {
+	d := parseUnderstanding("Sure! ```json\n{\"decision\": \"split\", \"confidence\": 0.8, \"reason\": \"big\", \"subtasks\": [\"a\", \"b\"]}\n```", "task")
 	if d.Decision != "split" || len(d.Subtasks) != 2 {
 		t.Errorf("got %+v", d)
 	}
-	if d := parseAssessment(`{"decision":"accept","confidence":0.2,"reason":"unsure"}`); d.Decision != "escalate" {
+	if d := parseUnderstanding(`{"decision":"accept","confidence":0.2,"reason":"unsure"}`, "task"); d.Decision != "escalate" {
 		t.Errorf("a low-confidence accept should escalate, got %+v", d)
 	}
-	if d := parseAssessment("I think I can do it"); d.Decision != "accept" {
-		t.Errorf("unreadable answers fall back to accept, got %+v", d)
+	if d := parseUnderstanding("I think I can do it", "the task"); d.Decision != "accept" || d.Contract.Goal != "the task" {
+		t.Errorf("unreadable answers fall back to accept with the task as the contract, got %+v", d)
 	}
-	if d := parseAssessment(`<think>{"decision":"escalate"}</think>{"decision":"clarify","question":"which db?"}`); d.Decision != "clarify" || d.Question != "which db?" {
+	if d := parseUnderstanding(`<think>{"decision":"escalate"}</think>{"decision":"clarify","question":"which db?"}`, "task"); d.Decision != "clarify" || d.Question != "which db?" {
 		t.Errorf("thinking must be ignored, got %+v", d)
+	}
+	d = parseUnderstanding(`{"decision":"accept","confidence":0.9,"contract":{"goal":"label photos","output":"a CSV","success":["every file labelled"],"needs":["vision"]}}`, "task")
+	if d.Contract.Goal != "label photos" || len(d.Contract.Success) != 1 || d.Contract.Needs[0] != "vision" {
+		t.Errorf("contract = %+v", d.Contract)
 	}
 }
 
@@ -181,7 +210,9 @@ func TestSampleMachine(t *testing.T) {
 	}
 }
 
-// runQueued adds a task and runs one attempt in-process with a fake Ollama.
+// runQueued adds a task and runs it in-process with a fake Ollama, stage
+// after stage, until it stops moving forward by itself (finished, or an
+// outcome such as escalate or paused that the test wants to look at).
 func runQueued(t *testing.T, task *queue.Task, model string, replies ...llm.Message) (*queue.Task, *testkit.FakeOllama) {
 	t.Helper()
 	cfg := testkit.Home(t)
@@ -194,8 +225,15 @@ func runQueued(t *testing.T, task *queue.Task, model string, replies ...llm.Mess
 	if err := queue.Add(task); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunTask(task.ID, "fake"); err != nil {
-		t.Fatal(err)
+	advancing := map[string]bool{"understood": true, "confirmed": true, "executed": true, "revise": true}
+	for i := 0; i < 12; i++ {
+		if err := RunTask(task.ID, "fake"); err != nil {
+			t.Fatal(err)
+		}
+		cur, _ := queue.Read(task.ID)
+		if a := cur.LastAttempt(); cur.Status != queue.StatusQueued || a == nil || !advancing[a.Outcome] {
+			break
+		}
 	}
 	got, err := queue.Read(task.ID)
 	if err != nil {
@@ -222,14 +260,15 @@ func TestRunTaskEscalatesWhenTheModelSaysSo(t *testing.T) {
 	repo := testkit.GitRepo(t)
 	got, _ := runQueued(t, &queue.Task{Prompt: "prove P != NP", Project: repo}, "fakemodel",
 		llm.Message{Role: "assistant", Content: `{"decision":"accept","confidence":0.8}`},
+		llm.Message{Role: "assistant", Content: `{"agree": true}`},
 		llm.Message{Role: "assistant", Content: "<list path=\".\"/>"},
 		llm.Message{Role: "assistant", Content: "<escalate>\nthis needs a research mathematician\n</escalate>"},
 	)
 	if got.Status != queue.StatusQueued || got.MinStrength != 3 || !strings.Contains(got.Note, "mathematician") {
 		t.Fatalf("task = %+v", got)
 	}
-	if got.Attempts[0].Outcome != "escalate" {
-		t.Errorf("attempt = %+v", got.Attempts[0])
+	if a := got.LastAttempt(); a.Outcome != "escalate" || a.Role != queue.StageExecute || got.CurrentStage() != queue.StageExecute {
+		t.Errorf("an escalation during execution keeps the contract and runs execute again: %+v", a)
 	}
 }
 
@@ -253,8 +292,7 @@ func TestUnattendedCommandsAreLimited(t *testing.T) {
 		t.Fatal("main.go must survive")
 	}
 	reqs := f.RequestsFor("fakemodel")
-	last := fmt.Sprint(reqs[len(reqs)-1]["messages"])
-	if !strings.Contains(last, "refused: not on the list of commands") {
+	if !strings.Contains(fmt.Sprint(reqs[1]["messages"]), "refused: not on the list of commands") {
 		t.Errorf("the model should be told the command was refused")
 	}
 	if got.Status != queue.StatusDone {
@@ -263,10 +301,32 @@ func TestUnattendedCommandsAreLimited(t *testing.T) {
 }
 
 func TestChatTask(t *testing.T) {
-	got, _ := runQueued(t, &queue.Task{Prompt: "what is 2+2?", Project: t.TempDir(), Kind: queue.KindChat}, "fakemodel",
-		llm.Message{Role: "assistant", Content: "4"})
-	if got.Status != queue.StatusDone || got.Result != "4" {
-		t.Errorf("task = %+v", got)
+	got, f := runQueued(t, &queue.Task{Prompt: "what is 2+2?", Project: t.TempDir(), Kind: queue.KindChat,
+		Settings: map[string]map[string]any{"evaluate": {"seed": 7}}}, "fakemodel",
+		llm.Message{Role: "assistant", Content: `{"decision":"accept","confidence":0.95,"contract":{"goal":"add 2 and 2","output":"a number","success":["the answer is 4"]}}`},
+		llm.Message{Role: "assistant", Content: `{"agree": true, "reason": "simple arithmetic"}`},
+		llm.Message{Role: "assistant", Content: "4"},
+		llm.Message{Role: "assistant", Content: `{"verdict":"accept","criteria":[{"criterion":"the answer is 4","met":true}],"summary":"correct"}`},
+	)
+	if got.Status != queue.StatusDone || got.Result != "4" || got.Verdict != queue.VerdictAccepted {
+		t.Fatalf("task = %+v", got)
+	}
+	// Each role used its own sampling settings: the config's, then the task's.
+	reqs := f.RequestsFor("fakemodel")
+	want := []float64{0.2, 0.1, 0.7, 0}
+	for i, w := range want {
+		if temp := reqs[i]["options"].(map[string]any)["temperature"]; temp != w {
+			t.Errorf("call %d (%s): temperature %v, want %v", i, got.Attempts[i].Role, temp, w)
+		}
+	}
+	if seed := reqs[3]["options"].(map[string]any)["seed"]; seed != float64(7) {
+		t.Errorf("the task's evaluate setting should apply, got seed %v", seed)
+	}
+	if !strings.Contains(fmt.Sprint(reqs[2]["messages"]), "the answer is 4") {
+		t.Error("the executor should get the contract")
+	}
+	if got.Confidence < 0.7 || len(got.Evidence) == 0 {
+		t.Errorf("an accepted, confirmed result should come with confidence and evidence: %.2f %v", got.Confidence, got.Evidence)
 	}
 }
 
@@ -289,12 +349,16 @@ func TestDoneWaitsForFailingChecks(t *testing.T) {
 		llm.Message{Role: "assistant", Content: "<write path=\"bad.go\">\npackage main\n\nfunc broken( {\n</write>\n<done>\nall done\n</done>"},
 		llm.Message{Role: "assistant", Content: "<read path=\"bad.go\"/>"},
 		llm.Message{Role: "assistant", Content: "<write path=\"bad.go\">\npackage main\n\nfunc fixed() {}\n</write>\n<done>\nfixed\n</done>"},
+		llm.Message{Role: "assistant", Content: `{"verdict":"accept","summary":"fixed"}`},
 	)
-	if got.Status != queue.StatusReview || got.Result != "fixed" {
+	if got.Status != queue.StatusReview || got.Result != "fixed" || got.Checks != "passed" {
 		t.Fatalf("task = %+v", got)
 	}
-	if n := len(f.RequestsFor("fakemodel")); n != 3 {
-		t.Errorf("the first done must be refused while the checks fail: %d model calls", n)
+	if n := len(f.RequestsFor("fakemodel")); n != 4 {
+		t.Errorf("the first done must be refused while the checks fail: %d model calls (3 work + 1 evaluation)", n)
+	}
+	if !strings.Contains(strings.Join(got.Evidence, "\n"), "checks passed") {
+		t.Errorf("evidence should mention the checks: %v", got.Evidence)
 	}
 }
 

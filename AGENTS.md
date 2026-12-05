@@ -23,8 +23,9 @@ Packages, lowest first (a package only imports the ones above it):
   tool-tag parser, native tool calls) and slot settings (/set)
 - internal/queue: tasks as files under flock, per-project .machinefriends.json
 - internal/worker: scheduler (busy rules, overflow, escalation, standing
-  orders), run-task (one attempt in a git worktree: assess, work, checks,
-  commit), busy detection, model health
+  orders, a model per stage), run-task (one stage of one task), pipeline.go
+  (understand, confirm, evaluate, diff warnings, verdict and confidence),
+  busy detection, model health
 - internal/session: slots, @targets, chat sends, shared transcript, queueing
   agent-slot messages, guide mode (read-only tools, MachineFriends' docs),
   save/load

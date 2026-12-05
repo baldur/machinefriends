@@ -39,21 +39,90 @@ Inside the REPL the same commands exist as `/submit`, `/queue`, `/task`,
 
 ## What a task goes through
 
-1. **Assessment.** Before touching anything, the model is asked whether it
-   should take the task on: `accept`, `split` (into 2-6 ordered parts),
-   `escalate` (needs a stronger model) or `clarify` (asks you a question). The
-   prompt tells the model that handing a task up is a good outcome, and an
-   `accept` with confidence under 0.4 counts as an escalation. This is the
-   "don't be too eager" part.
-2. **Work** in a **git worktree** of the project, on branch `mf/<task id>`,
-   under `~/.machinefriends/tasks/<id>/`. Your own checkout is never touched.
-   While working, the model can still stop with `<escalate>why</escalate>`.
-3. **Checks.** `<done>` only counts once the project's checks pass: `go test
-   ./...` for Go modules, or the `test` command in `.machinefriends.json`. If
-   they fail, the model is told why and keeps going.
-4. **Result.** Changes are committed to the task's branch and the task waits in
-   `review`. `apply` copies the change into your working tree (uncommitted);
-   `discard` deletes the branch. Nothing is merged or pushed for you.
+Every task except a command goes through four stages. Each stage is a
+separate step for the worker, so it picks a fitting model for each one (local
+or cloud, strong enough, and for the checking stages a different model from
+the one being checked).
+
+```
+understand ──► confirm ──► execute ──► evaluate ──► verdict
+    │  ▲           │          ▲   ▲        │
+    │  └─disputed──┘          │   └revise──┤   (max 2 revisions)
+    │   (stronger model,      └─reject─────┘   (a stronger model starts over)
+    │    then ask you)
+    └► split / escalate / ask you
+```
+
+1. **Understand.** A model reads the task, without doing it, and writes a
+   **contract**: the goal, what the output is, success criteria a reviewer can
+   check, and what it needs (e.g. vision). It may also split the task into
+   2–6 ordered parts, hand it to a stronger model, or ask you a question. The
+   prompt makes handing up a good outcome, and an accept with confidence under
+   0.4 counts as a hand-up. This is the "don't be too eager" part.
+2. **Confirm.** A different model checks that the contract describes what you
+   asked. If it disagrees, a stronger model writes the contract again with the
+   objection in mind; a second disagreement asks you (`needs-input`).
+   `--rigor quick` skips this stage.
+3. **Execute.** A model does the task against the contract. For code
+   (`--kind agent`, the default) that happens in a **git worktree** on branch
+   `mf/<task id>`, under `~/.machinefriends/tasks/<id>/`; your own checkout is
+   never touched. `<done>` only counts once the project's checks pass (`go
+   test ./...` for Go modules, or the `test` command in `.machinefriends.json`).
+   The model can stop with `<escalate>why</escalate>`. For a chat task the
+   result is the answer.
+4. **Evaluate.** A model at least as strong as the executor, preferably from
+   another model family, judges the result against the contract's success
+   criteria. For code it sees the diff, the checks, and warnings from an
+   automatic inspection (deleted or skipped tests, removed test functions,
+   placeholders like "rest unchanged", very large changes). It can **accept**,
+   send the work back to **revise** with a list of problems (twice at most),
+   or **reject** it, which throws the work away and has a stronger model start
+   over.
+
+**The verdict.** A finished task has a verdict, `accepted`, `uncertain`
+(still had problems after the revisions, or the evaluation was unreadable) or
+`rejected` (no stronger model was left), with a **confidence** and the
+**evidence** behind it. The confidence is worked out from what happened, not
+from what the models say about themselves: a second model agreeing on the
+contract, an evaluator from another family, the checks passing, fewer
+revisions and no warnings all raise it.
+
+Code changes then wait in `review`: `apply` copies them into your working tree
+(uncommitted); `discard` deletes the branch. Nothing is merged or pushed for
+you.
+
+### Getting the result back (for people, scripts and agents)
+
+```sh
+machinefriends submit --wait --json "…"   # blocks until the verdict, prints JSON
+machinefriends wait <id> --json           # the same for a task already queued
+machinefriends show <id> --json
+```
+
+The JSON has the state, stage, verdict, confidence, evidence, result, branch
+and diff summary, contract, reviews, attempts (with the role and sampling
+options of each) and cost. The exit code says what to do next: `0` accepted,
+`3` rejected, `4` uncertain, `5` needs your answer, `6` failed, blocked or
+cancelled, `7` timed out (`--timeout MIN`).
+
+### Sampling settings per role
+
+Each stage runs with its own sampling options, set in `config.json` under
+`roles` (applied on top of a model's own `options`):
+
+```json
+"roles": {
+  "understand":   {"options": {"temperature": 0.2}},
+  "confirm":      {"options": {"temperature": 0.1}},
+  "execute":      {"options": {"temperature": 0.3}},
+  "execute:chat": {"options": {"temperature": 0.7}},
+  "evaluate":     {"options": {"temperature": 0}}
+}
+```
+
+`ROLE:KIND` keys apply to one kind of task. A single task can override them:
+`submit --set execute.temp=0.9 --set evaluate.seed=1 "…"`. Every attempt
+records the options it used (`show`).
 
 | Status | Meaning |
 |---|---|
@@ -74,7 +143,10 @@ unmerged branches (use `--after <id>` to build on one).
 **Escalation**: when a model escalates, gets stuck (runs out of turns, repeats
 itself, stops without finishing) or times out, the task's required strength
 goes up by one and its worktree is reset, so the stronger model starts clean.
-`retry <id> --stronger` or `--strength N` does the same by hand.
+`retry <id> --stronger` or `--strength N` does the same by hand; `retry`
+executes the task again against its contract and evaluates it afresh.
+
+A split task's verdict is its weakest part's.
 
 ## When things run: being mindful of the Mac
 
@@ -200,7 +272,8 @@ in the REPL, or from the command line:
 machinefriends submit --compare local-coder,cloud-coder,cloud-devstral "Add a Median func with tests"
 ```
 
-Each runs in its own worktree (no assessment, so each actually tries), and
+Each runs in its own worktree (no understand or confirm stage, so each
+actually tries; each is still evaluated), and
 `machinefriends queue` / `show` give the outcome, time, tokens and cost of each,
 with a branch per model to diff.
 

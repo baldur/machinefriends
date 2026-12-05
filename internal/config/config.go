@@ -40,6 +40,36 @@ type ModelSpec struct {
 	Strength int            `json:"strength"` // capability rank, 1 (small) .. 5 (strongest)
 	Ctx      int            `json:"ctx"`      // context window to use
 	Options  map[string]any `json:"options,omitempty"`
+	Family   string         `json:"family,omitempty"` // model family; guessed from the name if empty
+}
+
+// ModelFamily is the family a model belongs to (qwen, mistral, openai,
+// anthropic, llama...). Checking roles prefer a different family from the
+// model whose work they check, so they don't share its blind spots.
+func (m ModelSpec) ModelFamily() string {
+	if m.Family != "" {
+		return strings.ToLower(m.Family)
+	}
+	name := strings.ToLower(strings.TrimPrefix(m.Model, BedrockPrefix))
+	if IsBedrock(m.Model) {
+		for _, region := range []string{"eu.", "us.", "apac.", "global."} {
+			name = strings.TrimPrefix(name, region)
+		}
+		if i := strings.IndexByte(name, '.'); i > 0 {
+			return name[:i] // provider: qwen, mistral, openai, anthropic...
+		}
+	}
+	end := strings.IndexFunc(name, func(r rune) bool { return r < 'a' || r > 'z' })
+	if end > 0 {
+		return name[:end]
+	}
+	return name
+}
+
+// RoleConfig holds a pipeline role's sampling options (temperature, top_p,
+// ...), applied on top of the model's own options.
+type RoleConfig struct {
+	Options map[string]any `json:"options"`
 }
 
 func (m ModelSpec) Cloud() bool { return IsBedrock(m.Model) }
@@ -80,10 +110,14 @@ type Config struct {
 		MaxTurns      int `json:"max_turns"`
 		TaskMinutes   int `json:"task_minutes"` // hard time limit per attempt
 		MaxAttempts   int `json:"max_attempts"`
+		MaxRevisions  int `json:"max_revisions"` // times an evaluator may send a result back
 	} `json:"worker"`
-	DefaultCloud string          `json:"default_cloud"` // "allow" or "never" for tasks that don't say
-	ExecAllow    []string        `json:"exec_allow"`    // extra command prefixes unattended tasks may run
-	Standing     []StandingOrder `json:"standing"`      // recurring work the worker queues by itself
+	// Roles: sampling options per pipeline stage (understand, confirm,
+	// execute, evaluate), optionally per task kind as "execute:chat".
+	Roles        map[string]RoleConfig `json:"roles"`
+	DefaultCloud string                `json:"default_cloud"` // "allow" or "never" for tasks that don't say
+	ExecAllow    []string              `json:"exec_allow"`    // extra command prefixes unattended tasks may run
+	Standing     []StandingOrder       `json:"standing"`      // recurring work the worker queues by itself
 }
 
 // StandingOrder is recurring work: the worker queues a new task from it
@@ -162,6 +196,14 @@ func Default() Config {
 	c.Worker.MaxTurns = 30
 	c.Worker.TaskMinutes = 60
 	c.Worker.MaxAttempts = 4
+	c.Worker.MaxRevisions = 2
+	c.Roles = map[string]RoleConfig{
+		"understand":   {Options: map[string]any{"temperature": 0.2}}, // read carefully, don't invent
+		"confirm":      {Options: map[string]any{"temperature": 0.1}}, // a strict second opinion
+		"execute":      {Options: map[string]any{"temperature": 0.3}}, // some freedom, still precise
+		"execute:chat": {Options: map[string]any{"temperature": 0.7}}, // answers and writing
+		"evaluate":     {Options: map[string]any{"temperature": 0.0}}, // judge consistently
+	}
 	c.DefaultCloud = "allow"
 	return c
 }
@@ -203,6 +245,18 @@ func (c Config) Spec(name string) (ModelSpec, bool) {
 		}
 	}
 	return ModelSpec{}, false
+}
+
+// RoleOptions are the sampling options for a role and task kind: the
+// role's, then the role-and-kind's ("execute:chat") on top.
+func (c Config) RoleOptions(role, kind string) map[string]any {
+	out := map[string]any{}
+	for _, key := range []string{role, role + ":" + kind} {
+		for k, v := range c.Roles[key].Options {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func (c Config) MaxStrength() int {

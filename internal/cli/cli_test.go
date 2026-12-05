@@ -17,10 +17,12 @@ import (
 func TestRunTaskToReviewBranch(t *testing.T) {
 	repo := testkit.GitRepo(t)
 	got, _ := runQueued(t, &queue.Task{Prompt: "add hello.txt", Project: repo}, "fakemodel",
-		llm.Message{Role: "assistant", Content: `{"decision":"accept","confidence":0.9,"reason":"easy"}`},
+		llm.Message{Role: "assistant", Content: `{"decision":"accept","confidence":0.9,"reason":"easy","contract":{"goal":"add hello.txt","success":["hello.txt contains hi"]}}`},
+		llm.Message{Role: "assistant", Content: `{"agree": true, "reason": "matches"}`},
 		llm.Message{Role: "assistant", Content: "<write path=\"hello.txt\">\nhi\n</write>\n<done>\nadded hello.txt\n</done>"},
+		llm.Message{Role: "assistant", Content: `{"verdict":"accept","criteria":[{"criterion":"hello.txt contains hi","met":true}],"summary":"adds hello.txt"}`},
 	)
-	if got.Status != queue.StatusReview || got.Result != "added hello.txt" || got.Branch == "" {
+	if got.Status != queue.StatusReview || got.Result != "added hello.txt" || got.Branch == "" || got.Verdict != queue.VerdictAccepted {
 		t.Fatalf("task = %+v", got)
 	}
 	if out, _ := tools.RunGit(repo, "show", got.Branch+":hello.txt"); out != "hi\n" {
@@ -32,8 +34,15 @@ func TestRunTaskToReviewBranch(t *testing.T) {
 	if wt, _ := tools.RunGit(repo, "worktree", "list"); strings.Count(wt, "\n") != 1 {
 		t.Errorf("the task worktree should be removed:\n%s", wt)
 	}
-	if a := got.Attempts[0]; a.Outcome != "review" || a.InTok == 0 {
-		t.Errorf("attempt = %+v", a)
+	var roles []string
+	for _, a := range got.Attempts {
+		roles = append(roles, a.Role+":"+a.Outcome)
+	}
+	if strings.Join(roles, " ") != "understand:understood confirm:confirmed execute:executed evaluate:accepted" || got.Attempts[2].InTok == 0 {
+		t.Errorf("attempts = %v", roles)
+	}
+	if !strings.Contains(describeTask(got), "verdict: accepted") || envelope(got).ExitCode != ExitAccepted {
+		t.Error("show and the JSON envelope should carry the verdict")
 	}
 
 	// Applying puts the change in the working tree, uncommitted.
@@ -69,6 +78,7 @@ func TestRetryKeepsTheReviewedCommit(t *testing.T) {
 	repo := testkit.GitRepo(t)
 	got, _ := runQueued(t, &queue.Task{Prompt: "add a", Project: repo, Assessed: true}, "fakemodel",
 		llm.Message{Role: "assistant", Content: "<write path=\"a.txt\">\na\n</write>\n<done>\nadded\n</done>"},
+		llm.Message{Role: "assistant", Content: `{"verdict":"accept","summary":"ok"}`},
 		// the retry gets stuck: the same reply three times
 		llm.Message{Role: "assistant", Content: "<list path=\".\"/>"},
 		llm.Message{Role: "assistant", Content: "<list path=\".\"/>"},
@@ -100,7 +110,8 @@ func TestDiscardRemovesWorktreeAndBranch(t *testing.T) {
 	}
 }
 
-// runQueued adds a task and runs one attempt in-process with a fake Ollama.
+// runQueued adds a task and runs its stages in-process with a fake Ollama
+// until it stops moving forward by itself.
 func runQueued(t *testing.T, task *queue.Task, model string, replies ...llm.Message) (*queue.Task, *testkit.FakeOllama) {
 	t.Helper()
 	cfg := testkit.Home(t)
@@ -113,8 +124,15 @@ func runQueued(t *testing.T, task *queue.Task, model string, replies ...llm.Mess
 	if err := queue.Add(task); err != nil {
 		t.Fatal(err)
 	}
-	if err := worker.RunTask(task.ID, "fake"); err != nil {
-		t.Fatal(err)
+	advancing := map[string]bool{"understood": true, "confirmed": true, "executed": true, "revise": true}
+	for i := 0; i < 12; i++ {
+		if err := worker.RunTask(task.ID, "fake"); err != nil {
+			t.Fatal(err)
+		}
+		cur, _ := queue.Read(task.ID)
+		if a := cur.LastAttempt(); cur.Status != queue.StatusQueued || a == nil || !advancing[a.Outcome] {
+			break
+		}
 	}
 	got, err := queue.Read(task.ID)
 	if err != nil {

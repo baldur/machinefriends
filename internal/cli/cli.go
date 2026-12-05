@@ -28,6 +28,7 @@ var Subcommands = map[string]func(args []string) error{
 	"queue":    Queue,
 	"ls":       Queue,
 	"show":     Show,
+	"wait":     Wait,
 	"cancel":   Cancel,
 	"retry":    Retry,
 	"answer":   Answer,
@@ -51,9 +52,19 @@ const QueueHelp = `work queue:
       --kind KIND        agent (default: changes code), chat (an answer)
                          or command (run what follows --, when the machine is free)
       --after ID         start from the branch of an earlier task
+      --rigor LEVEL      standard (default: understand, confirm, execute, evaluate)
+                         or quick (no confirm step)
+      --set ROLE.K=V     a sampling setting for one role, e.g. --set execute.temp=0.9
+                         (roles: understand, confirm, execute, evaluate; repeatable)
+      --wait             wait for the verdict, then print the task (exit code below)
+      --json             with --wait: print the result as JSON (progress on stderr)
+      --timeout MIN      with --wait: give up waiting after this many minutes
       a task of "-" reads it from stdin
+  machinefriends wait ID [--json] [--timeout MIN]   wait for a task's verdict
+      exit codes: 0 accepted, 3 rejected, 4 uncertain, 5 needs input (answer it),
+      6 failed/blocked/cancelled, 7 timed out
   machinefriends queue [--all]           list tasks (finished ones from the last day)
-  machinefriends show ID [--log]         details, attempts, result, diff summary
+  machinefriends show ID [--log|--json]  contract, verdict and evidence, attempts, result
   machinefriends cancel ID               stop a task
   machinefriends retry ID [--stronger|--strength N]  run it again, optionally with a stronger model
   machinefriends answer ID "text"        answer a task's question and queue it again
@@ -70,7 +81,8 @@ func Submit(args []string) error {
 	project := "."
 	var words []string
 	needsValue := map[string]bool{"--project": true, "--title": true, "--priority": true, "--model": true,
-		"--compare": true, "--kind": true, "--after": true}
+		"--compare": true, "--kind": true, "--after": true, "--rigor": true, "--set": true, "--timeout": true}
+	wait, asJSON, timeout := false, false, time.Duration(0)
 	for i := 0; i < len(args); i++ {
 		if needsValue[args[i]] && i+1 >= len(args) {
 			return fmt.Errorf("%s needs a value", args[i])
@@ -100,6 +112,25 @@ func Submit(args []string) error {
 			compare = strings.Split(next(), ",")
 		case "--kind":
 			t.Kind = next()
+		case "--rigor":
+			t.Rigor = next()
+			if t.Rigor != "quick" && t.Rigor != "standard" {
+				return fmt.Errorf("--rigor is quick or standard, got %q", t.Rigor)
+			}
+		case "--set":
+			if err := parseRoleSetting(t, next()); err != nil {
+				return err
+			}
+		case "--wait":
+			wait = true
+		case "--json":
+			asJSON = true
+		case "--timeout":
+			d, err := time.ParseDuration(next() + "m")
+			if err != nil {
+				return errors.New("--timeout needs minutes")
+			}
+			timeout = d
 		case "--after":
 			ref, err := queue.Find(next())
 			if err != nil {
@@ -163,6 +194,14 @@ func Submit(args []string) error {
 		}
 	}
 
+	say := func(format string, args ...any) {
+		if asJSON {
+			fmt.Fprintf(os.Stderr, format, args...)
+		} else {
+			ui.Say(format, args...)
+		}
+	}
+	var ids []string
 	if len(compare) > 0 {
 		group := queue.NewTaskID()
 		for _, m := range compare {
@@ -172,16 +211,35 @@ func Submit(args []string) error {
 			if err := queue.Add(&c); err != nil {
 				return err
 			}
-			ui.Say("queued %s on %s\n", c.ID, c.Model)
+			say("queued %s on %s\n", c.ID, c.Model)
+			ids = append(ids, c.ID)
 		}
+	} else {
+		if err := queue.Add(t); err != nil {
+			return err
+		}
+		say("queued %s: %s\n", t.ID, t.Title)
+		ids = append(ids, t.ID)
+	}
+	if _, alive := worker.ReadWorkerState(); !alive {
+		say("%s\n", "note: no worker is running; start one with `machinefriends worker`")
+	}
+	if !wait {
 		return nil
 	}
-	if err := queue.Add(t); err != nil {
-		return err
+	worst := 0
+	for _, id := range ids {
+		err := finishWait(id, asJSON, timeout)
+		var ee ExitError
+		switch {
+		case errors.As(err, &ee):
+			worst = max(worst, ee.Code)
+		case err != nil:
+			return err
+		}
 	}
-	ui.Say("queued %s: %s\n", t.ID, t.Title)
-	if _, alive := worker.ReadWorkerState(); !alive {
-		ui.Say("%s\n", "note: no worker is running; start one with `machinefriends worker`")
+	if worst > 0 {
+		return ExitError{worst}
 	}
 	return nil
 }
@@ -223,11 +281,17 @@ func TaskLine(t *queue.Task) string {
 		model = "-"
 	}
 	detail := t.Note
+	if !settled(t) && t.Kind != queue.KindCommand {
+		detail = t.CurrentStage() + " · " + detail
+	}
 	if t.Status == queue.StatusRunning && t.Progress.Action != "" {
-		detail = fmt.Sprintf("turn %d · %s", t.Progress.Turn, t.Progress.Action)
+		detail = fmt.Sprintf("%s · turn %d · %s", t.CurrentStage(), t.Progress.Turn, t.Progress.Action)
 	}
 	if (t.Status == queue.StatusReview || t.Status == queue.StatusDone) && t.Result != "" {
 		detail = t.Result
+	}
+	if t.Verdict != "" {
+		detail = fmt.Sprintf("%s%s %.2f%s%s · %s", verdictColor(t.Verdict), t.Verdict, t.Confidence, ui.ColorReset, ui.ColorDim, detail)
 	}
 	cost := ""
 	if c := t.Cost(); c > 0 {
@@ -270,11 +334,15 @@ func Queue(args []string) error {
 
 func Show(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: machinefriends show ID [--log]")
+		return errors.New("usage: machinefriends show ID [--log|--json]")
 	}
 	t, err := queue.Find(args[0])
 	if err != nil {
 		return err
+	}
+	if len(args) > 1 && args[1] == "--json" {
+		printJSON(t)
+		return nil
 	}
 	ui.Say("%s", describeTask(t))
 	if len(args) > 1 && args[1] == "--log" {
@@ -309,6 +377,7 @@ func describeTask(t *queue.Task) string {
 		fmt.Fprintf(&b, "  parts: %s\n", strings.Join(t.Children, ", "))
 	}
 	fmt.Fprintf(&b, "\n%s\n", tools.Indent(t.Prompt, "  "))
+	b.WriteString(pipelineText(t))
 	if len(t.Attempts) > 0 {
 		b.WriteString("\n  attempts:\n")
 		for i, a := range t.Attempts {
@@ -316,8 +385,8 @@ func describeTask(t *queue.Task) string {
 			if !a.Ended.IsZero() {
 				dur = a.Ended.Sub(a.Started).Round(time.Second).String()
 			}
-			fmt.Fprintf(&b, "  %d. %-13s %-9s %6s %6d in %6d out %s  %s\n", i+1, a.Model, a.Outcome, dur, a.InTok, a.OutTok,
-				llm.FormatUSD(a.Cost), ui.TruncRunes(a.Summary, 80))
+			fmt.Fprintf(&b, "  %d. %-10s %-13s %-10s %6s %6d in %6d out %s  %s\n", i+1, a.Role, a.Model, a.Outcome, dur, a.InTok, a.OutTok,
+				llm.FormatUSD(a.Cost), ui.TruncRunes(a.Summary, 70))
 		}
 	}
 	if t.Result != "" {
@@ -418,6 +487,14 @@ func retryTask(t *queue.Task, stronger bool) (*queue.Task, error) {
 			return fmt.Errorf("it is %s; cancel it first", t.Status)
 		}
 		t.Status, t.Note, t.Control = queue.StatusQueued, "retry requested", ""
+		// Do the task again against the same contract (or understand it
+		// first if there is none), and judge it afresh.
+		t.Stage = queue.StageExecute
+		if t.Contract == nil && !t.Assessed && t.Kind != queue.KindCommand {
+			t.Stage = ""
+		}
+		t.Verdict, t.Confidence, t.Evidence, t.Feedback = "", 0, nil, ""
+		delete(t.Rounds, "revise")
 		if stronger {
 			t.MinStrength = max(t.MinStrength, strongestWorked(t)+1)
 			t.Assessed = false
@@ -457,6 +534,9 @@ func Answer(args []string) error {
 		}
 		t.Prompt += "\n\nQuestion: " + t.Note + "\nAnswer: " + answer
 		t.Status, t.Note, t.Assessed = queue.StatusQueued, "answered", false
+		// Understand the task again with the answer.
+		t.Stage, t.Contract, t.Objection = "", nil, ""
+		delete(t.Rounds, queue.StageConfirm)
 		return nil
 	})
 	if err == nil {

@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,14 +22,12 @@ import (
 	"github.com/baldur/machinefriends/internal/ui"
 )
 
-// A task process: `machinefriends run-task ID --model SPEC` does one attempt
-// at one task and records the outcome in the queue. The worker starts it in
-// its own process group so it can be cancelled as a unit.
+// A task process: `machinefriends run-task ID --model SPEC` runs one stage of
+// one task (see pipeline.go) and records the outcome in the queue. The worker
+// starts it in its own process group so it can be cancelled as a unit.
 //
 // Agent tasks work in a git worktree of the project on branch mf/<id>, so
-// the person's own checkout is never touched. Before working, the model
-// assesses the task and may accept it, split it, ask for a stronger model,
-// or ask a question.
+// the person's own checkout is never touched.
 
 var errPaused = errors.New("paused")
 var errCancelled = errors.New("cancelled")
@@ -114,14 +111,19 @@ func RunTask(id, specName string) error {
 	fu := &fileUI{f: logf, taskID: id}
 	ui.Current = fu
 	llm.CurrentTaskID = id
-	fu.write(fmt.Sprintf("\n===== attempt with %s (%s) at %s =====\n", spec.Name, spec.Model, time.Now().Format(time.RFC3339)))
+	stage := t.CurrentStage()
+	opts := roleOptions(spec, cfg, t, stage)
+	fu.write(fmt.Sprintf("\n===== %s with %s (%s) at %s =====\n", stage, spec.Name, spec.Model, time.Now().Format(time.RFC3339)))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Worker.TaskMinutes)*time.Minute)
 	defer cancel()
 
-	attempt := queue.Attempt{Model: spec.Name, Started: time.Now()}
+	attempt := queue.Attempt{Model: spec.Name, Role: stage, Started: time.Now()}
+	if t.Kind != queue.KindCommand {
+		attempt.Options = opts
+	}
 	if _, err := queue.Update(id, func(t *queue.Task) error {
 		if t.Control == "cancel" || t.Finished() || (t.Status != queue.StatusRunning && t.Status != queue.StatusQueued) {
 			return fmt.Errorf("task %s is %s; not starting", id, t.Status)
@@ -145,15 +147,25 @@ func RunTask(id, specName string) error {
 		usage.Unlock()
 	}
 
-	var outcome, summary string
-	switch t.Kind {
-	case queue.KindChat:
-		outcome, summary = runChatTask(ctx, t, spec, onStats)
-	case queue.KindCommand:
-		outcome, summary = runCommandTask(ctx, t, fu)
-	default:
-		outcome, summary = runAgentTask(ctx, t, spec, cfg, onStats)
+	if t.Kind == queue.KindAgent && stage != queue.StageExecute {
+		os.Chdir(t.Project) // read-only stages see the project as it is
 	}
+	var res stageResult
+	switch {
+	case t.Kind == queue.KindCommand:
+		res = runCommandTask(ctx, t, fu)
+	case stage == queue.StageUnderstand:
+		res = runUnderstand(ctx, t, spec, cfg, opts, onStats)
+	case stage == queue.StageConfirm:
+		res = runConfirm(ctx, t, spec, cfg, opts, onStats)
+	case stage == queue.StageEvaluate:
+		res = runEvaluate(ctx, t, spec, cfg, opts, onStats)
+	case t.Kind == queue.KindChat:
+		res = runChatTask(ctx, t, spec, opts, onStats)
+	default:
+		res = runAgentTask(ctx, t, spec, cfg, opts, onStats)
+	}
+	outcome, summary := res.outcome, res.summary
 	fu.write(fmt.Sprintf("\n===== outcome: %s: %s =====\n", outcome, summary))
 	if outcome == "unavailable" {
 		markUnavailable(spec.Name, ui.TruncRunes(summary, 200))
@@ -169,12 +181,20 @@ func RunTask(id, specName string) error {
 			// an interruption, not a decision to drop the task.
 			outcome, summary = "paused", "interrupted; will resume"
 		}
+		apply := res.apply
+		if outcome != res.outcome {
+			apply = nil // overridden: cancel or pause
+		}
 		if a := t.LastAttempt(); a != nil {
 			a.Ended, a.Outcome, a.Summary = time.Now(), outcome, summary
 			a.InTok, a.OutTok, a.Cost = usage.in, usage.out, usage.cost
 		}
 		t.PID, t.Control = 0, ""
-		applyOutcome(t, outcome, summary, spec, cfg)
+		if apply != nil {
+			apply(t)
+		} else {
+			applyOutcome(t, outcome, summary, spec, cfg)
+		}
 		return nil
 	})
 	if final != nil {
@@ -209,7 +229,6 @@ func applyOutcome(t *queue.Task, outcome, summary string, spec config.ModelSpec,
 	case "escalate", "stuck", "timeout":
 		// Needs a stronger model. If there is none, a person has to look.
 		t.MinStrength = max(t.MinStrength, spec.Strength+1)
-		t.Assessed = false
 		if t.MinStrength > cfg.MaxStrength() {
 			t.Status, t.Note = queue.StatusBlocked, "no model strong enough is configured: "+summary
 		} else {
@@ -230,20 +249,24 @@ func applyOutcome(t *queue.Task, outcome, summary string, spec config.ModelSpec,
 	}
 }
 
-func runChatTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, onStats func(llm.Stats)) (string, string) {
-	a := agentFor(spec, 1)
+func runChatTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, opts map[string]any, onStats func(llm.Stats)) stageResult {
+	a := roleAgent(spec, opts, 1)
 	a.OnStats = onStats
-	ui.Current.SlotBegin(a.Name, agent.Header(a), t.Prompt)
-	reply, err := a.Call(ctx, []llm.Message{{Role: "user", Content: t.Prompt}}, nil, true)
+	ui.Current.SlotBegin(a.Name, "execute · "+agent.Header(a), t.Prompt)
+	reply, err := a.Call(ctx, []llm.Message{{Role: "user", Content: executeInstruction(t)}}, nil, true)
 	if err != nil {
-		return errorOutcome(ctx, err)
+		return plain(errorOutcome(ctx, err))
 	}
-	return "done", strings.TrimSpace(agent.ReThink.ReplaceAllString(reply.Content, ""))
+	answer := strings.TrimSpace(agent.ReThink.ReplaceAllString(reply.Content, ""))
+	return stageResult{"executed", ui.TruncRunes(answer, 200), func(t *queue.Task) {
+		t.Result, t.Executor = answer, spec.Name
+		t.Stage, t.Status, t.Note = queue.StageEvaluate, queue.StatusQueued, "answered by "+spec.Name+"; next: evaluate"
+	}}
 }
 
-func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) (string, string) {
+func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) stageResult {
 	if len(t.Command) == 0 {
-		return "failed", "no command given"
+		return plain("failed", "no command given")
 	}
 	cmd := exec.CommandContext(ctx, t.Command[0], t.Command[1:]...)
 	cmd.Dir = t.Project
@@ -269,12 +292,15 @@ func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) (string, str
 	err := cmd.Run()
 	close(done)
 	if ctx.Err() != nil {
-		return errorOutcome(ctx, ctx.Err())
+		return plain(errorOutcome(ctx, ctx.Err()))
 	}
 	if err != nil {
-		return "failed", err.Error()
+		return plain("failed", err.Error())
 	}
-	return "done", "command finished"
+	return stageResult{"done", "command finished", func(t *queue.Task) {
+		t.Status, t.Note, t.Result = queue.StatusDone, "", "command finished"
+		t.Verdict, t.Confidence, t.Evidence = queue.VerdictAccepted, 0.9, []string{"exit status 0: " + strings.Join(t.Command, " ")}
+	}}
 }
 
 // agentFor makes an unattended slot for a model spec.
@@ -309,50 +335,22 @@ func errorOutcome(ctx context.Context, err error) (string, string) {
 	return "failed", err.Error()
 }
 
-func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg config.Config, onStats func(llm.Stats)) (string, string) {
+func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg config.Config, opts map[string]any, onStats func(llm.Stats)) stageResult {
 	wt, err := PrepareWorktree(t)
 	if err != nil {
-		return "failed", err.Error()
+		return plain("failed", err.Error())
 	}
 	if err := os.Chdir(wt); err != nil {
-		return "failed", err.Error()
+		return plain("failed", err.Error())
 	}
 	startTip, _ := tools.RunGit(wt, "rev-parse", "HEAD")
 	startTip = strings.TrimSpace(startTip)
 
-	if !t.Assessed {
-		decision, err := assess(ctx, t, spec, cfg, onStats)
-		if err != nil {
-			return errorOutcome(ctx, err)
-		}
-		switch decision.Decision {
-		case "split":
-			if depth(t) < 2 && len(decision.Subtasks) >= 2 {
-				ids, err := splitTask(t, decision.Subtasks)
-				if err != nil {
-					return "failed", err.Error()
-				}
-				RemoveWorktree(t)
-				return "split", fmt.Sprintf("split into %d tasks: %s", len(ids), strings.Join(ids, ", "))
-			}
-		case "escalate":
-			RemoveWorktree(t)
-			return "escalate", decision.Reason
-		case "clarify":
-			RemoveWorktree(t)
-			q := decision.Question
-			if q == "" {
-				q = decision.Reason
-			}
-			return "clarify", q
-		}
-		queue.Update(t.ID, func(t *queue.Task) error { t.Assessed = true; return nil })
-	}
-
-	a := agentFor(spec, cfg.Worker.MaxTurns)
+	a := roleAgent(spec, opts, cfg.Worker.MaxTurns)
 	a.OnStats = onStats
 	a.Extra = unattendedPrompt(t, cfg)
 	pc := queue.LoadProjectConfig(t.Project)
+	test := pc.TestCommand(t.Project)
 	a.ExecArgv = true // no shell: arguments are never expanded
 	a.AllowExec = func(cmd string) (bool, string) {
 		if _, why := tools.UnattendedCommand(cmd, allowedCommands(cfg, pc)); why != "" {
@@ -360,7 +358,7 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 		}
 		return true, ""
 	}
-	if test := pc.TestCommand(t.Project); test != "" {
+	if test != "" {
 		a.Verify = func(ctx context.Context) (string, bool) {
 			ui.Say("  [check] %s\n", test)
 			r := tools.Exec(ctx, test)
@@ -388,7 +386,7 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 
 	// Resume a paused conversation, or start a new one.
 	convPath := filepath.Join(queue.TaskDir(t.ID), "conversation.json")
-	instruction := t.Prompt
+	instruction := executeInstruction(t)
 	if data, err := os.ReadFile(convPath); err == nil && json.Unmarshal(data, &a.Messages) == nil && len(a.Messages) > 1 {
 		instruction = "You were paused and are now resuming, possibly as a different model. Check the current state of the files, then continue the task."
 		for _, m := range a.Messages {
@@ -409,15 +407,15 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 	case errors.As(runErr, &escalate):
 		resetWorktree(t, startTip)
 		os.Remove(convPath)
-		return "escalate", escalate.Reason
+		return plain("escalate", escalate.Reason)
 	case errors.Is(runErr, errPaused):
 		data, _ := json.Marshal(a.Messages)
 		os.WriteFile(convPath, data, 0644)
-		return "paused", "machine busy; the conversation is saved and will resume"
+		return plain("paused", "machine busy; the conversation is saved and will resume")
 	case errors.Is(runErr, agent.ErrMaxTurns), errors.Is(runErr, agent.ErrNoProgress):
 		resetWorktree(t, startTip)
 		os.Remove(convPath)
-		return "stuck", runErr.Error()
+		return plain("stuck", runErr.Error())
 	case runErr != nil:
 		out, sum := errorOutcome(ctx, runErr)
 		switch out {
@@ -430,19 +428,27 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 			data, _ := json.Marshal(a.Messages)
 			os.WriteFile(convPath, data, 0644)
 		}
-		return out, sum
+		return plain(out, sum)
 	}
 	os.Remove(convPath)
 
 	committed, err := commitWork(t, spec, a.DoneSummary)
 	RemoveWorktree(t)
 	if err != nil {
-		return "failed", "could not commit the work: " + err.Error()
+		return plain("failed", "could not commit the work: "+err.Error())
 	}
-	if !committed {
-		return "done", a.DoneSummary + " (no file changes)"
+	summary := a.DoneSummary
+	if !committed && t.Rounds["revise"] == 0 {
+		summary += " (no file changes)"
 	}
-	return "review", a.DoneSummary
+	checks := "none"
+	if test != "" {
+		checks = "passed" // Run only finishes once Verify passes
+	}
+	return stageResult{"executed", summary, func(t *queue.Task) {
+		t.Result, t.Executor, t.Checks = summary, spec.Name, checks
+		t.Stage, t.Status, t.Note = queue.StageEvaluate, queue.StatusQueued, "done by "+spec.Name+"; next: evaluate"
+	}}
 }
 
 func unattendedPrompt(t *queue.Task, cfg config.Config) string {
@@ -467,79 +473,6 @@ func unattendedPrompt(t *queue.Task, cfg config.Config) string {
 
 func allowedCommands(cfg config.Config, pc queue.ProjectConfig) []string {
 	return append(append(append([]string(nil), tools.SafeCommands...), cfg.ExecAllow...), pc.Exec...)
-}
-
-// --- assessment ---
-
-type assessment struct {
-	Decision   string   `json:"decision"`
-	Confidence float64  `json:"confidence"`
-	Reason     string   `json:"reason"`
-	Subtasks   []string `json:"subtasks"`
-	Question   string   `json:"question"`
-}
-
-var reJSONObject = regexp.MustCompile(`(?s)\{.*\}`)
-
-// assess asks the model whether it should take the task on. Models tend to
-// be over-eager, so the prompt makes declining a respectable answer and a
-// low-confidence accept counts as an escalation.
-func assess(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg config.Config, onStats func(llm.Stats)) (assessment, error) {
-	var b strings.Builder
-	b.WriteString("You are deciding whether to take on a coding task. Do NOT do the task now.\n\n")
-	fmt.Fprintf(&b, "You are %q, capability %d on a scale of 1 to %d. Stronger models are available for harder work", spec.Name, spec.Strength, cfg.MaxStrength())
-	b.WriteString(", so handing a task up is a good, normal outcome.\n\n")
-	b.WriteString(agent.EnvironmentInfo() + "\n")
-	if data, err := os.ReadFile(agent.AgentsFile); err == nil {
-		b.WriteString("\nAGENTS.md (start):\n" + tools.TruncateMiddle(string(data), 1500) + "\n")
-	}
-	if t.Parent != "" {
-		if p, err := queue.Read(t.Parent); err == nil {
-			b.WriteString("\nThis task is one part of a larger one: " + p.Prompt + "\n")
-		}
-	}
-	b.WriteString("\nTASK:\n" + t.Prompt + "\n\n")
-	b.WriteString(`Reply with JSON only:
-{"decision": "accept" | "split" | "escalate" | "clarify",
- "confidence": 0.0 to 1.0,
- "reason": "one sentence",
- "subtasks": ["..."],
- "question": "..."}
-
-- accept: you are confident you can finish it in about 20 tool steps and check it works.
-- split: it has several separable parts. Give 2 to 6 subtasks, in order; together they must do the whole task, each must make sense on its own.
-- escalate: it needs more knowledge, care or reasoning than you can reliably give.
-- clarify: a sensible developer could not start without an answer. Put it in "question".`)
-
-	a := agentFor(spec, 1)
-	a.OnStats = onStats
-	ui.Current.SlotBegin(a.Name, "assessment by "+spec.Name, t.Prompt)
-	reply, err := a.Call(ctx, []llm.Message{{Role: "user", Content: b.String()}}, nil, true)
-	if err != nil {
-		return assessment{}, err
-	}
-	d := parseAssessment(reply.Content)
-	ui.Current.Print(fmt.Sprintf("\nassessment: %s (confidence %.2f): %s\n", d.Decision, d.Confidence, d.Reason))
-	return d, nil
-}
-
-func parseAssessment(reply string) assessment {
-	reply = agent.ReThink.ReplaceAllString(reply, "")
-	var d assessment
-	if m := reJSONObject.FindString(reply); m == "" || json.Unmarshal([]byte(m), &d) != nil {
-		return assessment{Decision: "accept", Confidence: 0.5, Reason: "the model's assessment could not be read"}
-	}
-	d.Decision = strings.ToLower(strings.TrimSpace(d.Decision))
-	switch d.Decision {
-	case "accept", "split", "escalate", "clarify":
-	default:
-		d.Decision = "accept"
-	}
-	if d.Decision == "accept" && d.Confidence > 0 && d.Confidence < 0.4 {
-		d.Decision = "escalate"
-		d.Reason = fmt.Sprintf("low confidence (%.2f): %s", d.Confidence, d.Reason)
-	}
-	return d
 }
 
 func depth(t *queue.Task) int {
