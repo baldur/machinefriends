@@ -41,15 +41,19 @@ func TestToBedrockMessages(t *testing.T) {
 
 // fakeBedrock answers Converse calls and records their input.
 type fakeBedrock struct {
-	mu    sync.Mutex
-	calls []*bedrockruntime.ConverseInput
-	reply string
+	mu     sync.Mutex
+	calls  []*bedrockruntime.ConverseInput
+	reply  string
+	noTemp bool // refuse temperature, like Amazon Ergo
 }
 
 func (f *fakeBedrock) Converse(ctx context.Context, in *bedrockruntime.ConverseInput, _ ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseOutput, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, in)
 	f.mu.Unlock()
+	if f.noTemp && in.InferenceConfig != nil && in.InferenceConfig.Temperature != nil {
+		return nil, errors.New("operation error Bedrock Runtime: Converse, ValidationException: This model doesn't support the temperature field. Remove temperature and try again.")
+	}
 	return &bedrockruntime.ConverseOutput{
 		Output: &types.ConverseOutputMemberMessage{Value: types.Message{Role: types.ConversationRoleAssistant,
 			Content: []types.ContentBlock{&types.ContentBlockMemberText{Value: f.reply}}}},
@@ -124,4 +128,26 @@ func testHome(t *testing.T) config.Config {
 		t.Fatal(err)
 	}
 	return cfg
+}
+
+func TestBedrockDropsSettingsAModelRefuses(t *testing.T) {
+	testHome(t)
+	f := useFakeBedrock(t, "391")
+	f.noTemp = true
+	model := "bedrock:global.amazon.ergo-1.0"
+	req := ChatRequest{Model: model, Messages: []Message{{Role: "user", Content: "17*23?"}},
+		Options: map[string]any{"temperature": 0.0, "top_p": 0.9, "num_predict": float64(8192)}}
+	msg, _, err := Complete(context.Background(), req, nil)
+	if err != nil || msg.Content != "391" {
+		t.Fatalf("the call should be retried without temperature: %q %v", msg.Content, err)
+	}
+	if len(f.calls) != 2 || f.calls[1].InferenceConfig.Temperature != nil || f.calls[1].InferenceConfig.TopP == nil {
+		t.Fatalf("want a retry without temperature (keeping top_p), got %d calls", len(f.calls))
+	}
+	if got := *f.calls[1].InferenceConfig.MaxTokens; got != 8192 {
+		t.Errorf("num_predict from config.json (a float) should set the reply limit, got %d", got)
+	}
+	if _, _, err := Complete(context.Background(), req, nil); err != nil || len(f.calls) != 3 {
+		t.Errorf("later calls should leave temperature out straight away: %d calls, %v", len(f.calls), err)
+	}
 }

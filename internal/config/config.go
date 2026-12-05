@@ -70,9 +70,25 @@ func (m ModelSpec) ModelFamily() string {
 // ...), applied on top of the model's own options.
 type RoleConfig struct {
 	Options map[string]any `json:"options"`
+	// Prefer lists models (config names) to use for this role first,
+	// whenever one is usable for the task: strong enough, allowed (a
+	// local-only task never gets a cloud model), within budget, not the
+	// model whose work is being checked. Otherwise the usual choice applies.
+	Prefer []string `json:"prefer,omitempty"`
 }
 
-func (m ModelSpec) Cloud() bool { return IsBedrock(m.Model) }
+// Cloud reports whether the model runs off this machine. Besides Bedrock,
+// Ollama can serve hosted models (names ending in ":cloud" or "-cloud"):
+// those go through the local Ollama but run on Ollama's servers, so they
+// count as cloud for local-only tasks.
+func (m ModelSpec) Cloud() bool { return IsRemote(m.Model) }
+
+// IsRemote reports whether a model name refers to a model that runs off
+// this machine.
+func IsRemote(model string) bool {
+	name := strings.ToLower(model)
+	return IsBedrock(model) || strings.HasSuffix(name, ":cloud") || strings.HasSuffix(name, "-cloud")
+}
 
 // Price is USD per million tokens.
 type Price struct {
@@ -156,6 +172,11 @@ func Default() Config {
 		{Name: "cloud-coder", Model: "bedrock:qwen.qwen3-coder-30b-a3b-v1:0", Strength: 2, Ctx: 32768},
 		{Name: "cloud-next", Model: "bedrock:qwen.qwen3-next-80b-a3b", Strength: 3, Ctx: 32768},
 		{Name: "cloud-devstral", Model: "bedrock:mistral.devstral-2-123b", Strength: 4, Ctx: 65536},
+		// Amazon's open-weights reasoning model (1.1T parameters, mixture of
+		// experts): only through the global profile, and it refuses
+		// temperature. Its reasoning counts as output, hence the longer reply.
+		{Name: "cloud-ergo", Model: "bedrock:global.amazon.ergo-1.0", Strength: 4, Ctx: 65536,
+			Options: map[string]any{"num_predict": 8192}},
 		{Name: "cloud-sonnet", Model: "bedrock:anthropic.claude-3-5-sonnet-20241022-v2:0", Strength: 5, Ctx: 200000},
 		// Claude models are left out: on Bedrock they need Anthropic's use-case
 		// form approved first. Their prices stay below for anyone who adds them.
@@ -171,6 +192,7 @@ func Default() Config {
 		"mistral.devstral-2-123b":       {0.48, 2.40, false},
 		"zai.glm-4.7-flash":             {0.08, 0.48, false},
 		"minimax.minimax-m2.5":          {0.36, 1.44, false},
+		"global.amazon.ergo-1.0":        {1.10, 3.30, false},
 		// Not in the price list API yet: a conservative estimate.
 		"qwen.qwen3-next-80b-a3b": {0.50, 2.00, true},
 		// Anthropic models are sold through AWS Marketplace and missing from
@@ -198,11 +220,11 @@ func Default() Config {
 	c.Worker.MaxAttempts = 4
 	c.Worker.MaxRevisions = 2
 	c.Roles = map[string]RoleConfig{
-		"understand":   {Options: map[string]any{"temperature": 0.2}}, // read carefully, don't invent
-		"confirm":      {Options: map[string]any{"temperature": 0.1}}, // a strict second opinion
-		"execute":      {Options: map[string]any{"temperature": 0.3}}, // some freedom, still precise
-		"execute:chat": {Options: map[string]any{"temperature": 0.7}}, // answers and writing
-		"evaluate":     {Options: map[string]any{"temperature": 0.0}}, // judge consistently
+		"understand":   {Options: map[string]any{"temperature": 0.2}},                                 // read carefully, don't invent
+		"confirm":      {Options: map[string]any{"temperature": 0.1}},                                 // a strict second opinion
+		"execute":      {Options: map[string]any{"temperature": 0.3}},                                 // some freedom, still precise
+		"execute:chat": {Options: map[string]any{"temperature": 0.7}},                                 // answers and writing
+		"evaluate":     {Options: map[string]any{"temperature": 0.0}, Prefer: []string{"cloud-ergo"}}, // judge consistently, with Ergo when allowed
 	}
 	c.DefaultCloud = "allow"
 	return c
@@ -245,6 +267,14 @@ func (c Config) Spec(name string) (ModelSpec, bool) {
 		}
 	}
 	return ModelSpec{}, false
+}
+
+// RolePrefer is the list of preferred models for a role and task kind.
+func (c Config) RolePrefer(role, kind string) []string {
+	if p := c.Roles[role+":"+kind].Prefer; len(p) > 0 {
+		return p
+	}
+	return c.Roles[role].Prefer
 }
 
 // RoleOptions are the sampling options for a role and task kind: the

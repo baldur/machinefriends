@@ -243,7 +243,7 @@ func queueAgentCompare(agents []*agent.Agent, text string) error {
 	for _, a := range agents {
 		t := &queue.Task{Prompt: text, Title: queue.TitleFrom(text) + " [" + a.Name + "]", Project: root, Kind: queue.KindAgent,
 			Model: a.Model, Group: group, Assessed: true}
-		if config.IsBedrock(a.Model) {
+		if config.IsRemote(a.Model) {
 			t.Cloud = "allow"
 		}
 		if err := queue.Add(t); err != nil {

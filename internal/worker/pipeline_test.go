@@ -160,6 +160,24 @@ func TestModelFamilies(t *testing.T) {
 	}
 }
 
+func TestOllamaCloudModelsCountAsCloud(t *testing.T) {
+	for model, cloud := range map[string]bool{
+		"ergo:cloud": true, "gpt-oss:120b-cloud": true, "bedrock:mistral.devstral-2-123b": true,
+		"qwen3-coder:30b": false, "cloudy-llama:8b": false,
+	} {
+		if got := (config.ModelSpec{Model: model}).Cloud(); got != cloud {
+			t.Errorf("%s: cloud = %v, want %v", model, got, cloud)
+		}
+	}
+	// So a local-only task never gets one.
+	cfg := testkit.Home(t)
+	cfg.Models = []config.ModelSpec{{Name: "ergo-ollama", Model: "ergo:cloud", Strength: 4}}
+	private := &queue.Task{Kind: queue.KindAgent, Cloud: "never", Stage: queue.StageExecute}
+	if s, _, _ := chooseModel(private, cfg, MachineState{}, 1, true, true, 0); s != nil {
+		t.Errorf("a local-only task must not run on an Ollama cloud model, got %s", s.Name)
+	}
+}
+
 func TestSplitVerdictIsTheWeakestPart(t *testing.T) {
 	parent := &queue.Task{}
 	splitVerdict(parent, []*queue.Task{

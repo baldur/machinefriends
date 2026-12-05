@@ -90,6 +90,29 @@ func TestChooseModel(t *testing.T) {
 	if name, _, _ := pick(confirm, free, 1, true, 0); name != "big" {
 		t.Errorf("the confirmer should not be the model that wrote the contract, got %q", name)
 	}
+	// A role's preferred model: Ergo judges whenever it can, even on a free Mac.
+	cfg.Models = append(cfg.Models, config.ModelSpec{Name: "ergo", Model: "bedrock:global.amazon.ergo-1.0", Strength: 4})
+	cfg.Roles["evaluate"] = config.RoleConfig{Prefer: []string{"ergo"}}
+	judge = &queue.Task{Kind: queue.KindAgent, Stage: queue.StageEvaluate, Executor: "small", Created: time.Now()}
+	if name, _, _ := pick(judge, free, 1, true, 0); name != "ergo" {
+		t.Errorf("the preferred evaluator should judge, got %q", name)
+	}
+	if name, _, _ := pick(judge, free, 1, true, 99); name != "big" {
+		t.Errorf("with the budget spent, the usual choice applies, got %q", name)
+	}
+	judge.Cloud = "never"
+	if name, _, _ := pick(judge, free, 1, true, 0); name != "big" {
+		t.Errorf("a local-only task never goes to the preferred cloud model, got %q", name)
+	}
+	ergoWork := &queue.Task{Kind: queue.KindAgent, Stage: queue.StageEvaluate, Executor: "ergo", Created: time.Now()}
+	if name, _, _ := pick(ergoWork, free, 1, true, 0); name != "cloud-strong" {
+		t.Errorf("Ergo must not judge its own work, got %q", name)
+	}
+	if name, _, _ := pick(&queue.Task{Kind: queue.KindAgent, Stage: queue.StageExecute, Created: time.Now()}, free, 1, true, 0); name != "small" {
+		t.Errorf("the evaluate preference doesn't change who executes, got %q", name)
+	}
+	cfg.Models = cfg.Models[:len(cfg.Models)-1]
+	delete(cfg.Roles, "evaluate")
 	disputed := &queue.Task{Kind: queue.KindAgent, Stage: queue.StageUnderstand, UnderstandMin: 3, Created: time.Now()}
 	if name, _, _ := pick(disputed, free, 1, true, 0); name != "big" {
 		t.Errorf("after a dispute a stronger model writes the contract, got %q", name)

@@ -429,6 +429,19 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	sortByIndependence(locals, avoid, cfg)
 	sortByIndependence(clouds, avoid, cfg)
 
+	// A role's preferred models come first whenever one can be used now.
+	if !pinOK {
+		for _, name := range cfg.RolePrefer(stage, t.Kind) {
+			p, ok := cfg.Spec(name)
+			if !ok || p.Strength < minS || p.Name == avoid || !usable(p) {
+				continue
+			}
+			if p.Cloud() && cloudOK && budgetLeft && cloudFree || !p.Cloud() && !m.Busy && localFree {
+				return &p, "", ""
+			}
+		}
+	}
+
 	if len(locals) > 0 && !m.Busy && localFree {
 		// A checker that would be the very model it checks: an independent
 		// cloud model is worth its small cost, when allowed.

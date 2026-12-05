@@ -120,6 +120,16 @@ Each stage runs with its own sampling options, set in `config.json` under
 }
 ```
 
+A role can also **prefer** models: `"evaluate": {"options": {...}, "prefer":
+["cloud-ergo"]}` (the default) has Amazon Ergo judge every result whenever it
+can: when it is strong enough, the task may use the cloud, the budget allows,
+and Ergo didn't do the work itself. Otherwise the usual choice applies. If a
+model refuses a setting (Ergo refuses `temperature`), the call is retried
+without it.
+
+Ollama models whose names end in `:cloud` or `-cloud` run on Ollama's servers;
+they count as cloud models, so local-only tasks never use them.
+
 `ROLE:KIND` keys apply to one kind of task. A single task can override them:
 `submit --set execute.temp=0.9 --set evaluate.seed=1 "…"`. Every attempt
 records the options it used (`show`).
@@ -190,6 +200,7 @@ the cheapest model that is strong enough, preferring local ones.
 | cloud-coder | Bedrock qwen3-coder-30b | 2 | $0.18 / $0.70 |
 | cloud-next | Bedrock qwen3-next-80b | 3 | ~$0.50 / $2.00 (estimate) |
 | cloud-devstral | Bedrock Devstral 2 123B | 4 | $0.48 / $2.40 |
+| cloud-ergo | Bedrock Amazon Ergo 1.0 (open weights, 1.1T, reasoning) | 4 | $1.10 / $3.30 |
 
 Prices marked as estimates aren't in the AWS price list API; check your bill
 and adjust `bedrock.prices`.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -76,8 +77,14 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 	}
 
 	maxTokens := cfg.Bedrock.MaxTokens
-	if n, ok := req.Options["num_predict"].(int); ok && n > 0 {
+	switch n := req.Options["num_predict"].(type) { // int from /set, float64 from config.json
+	case int:
 		maxTokens = n
+	case float64:
+		maxTokens = int(n)
+	}
+	if maxTokens <= 0 {
+		maxTokens = cfg.Bedrock.MaxTokens
 	}
 	inf := &types.InferenceConfiguration{MaxTokens: aws.Int32(int32(maxTokens))}
 	if v, ok := req.Options["temperature"].(float64); ok {
@@ -86,6 +93,7 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 	if v, ok := req.Options["top_p"].(float64); ok {
 		inf.TopP = aws.Float32(float32(v))
 	}
+	dropRefused(modelID, inf, nil)
 
 	// Worst case for this call: the whole prompt plus a maximum-length reply.
 	price := cfg.Price(modelID)
@@ -109,9 +117,15 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 	var firstToken time.Time
 
 	if onToken == nil {
-		out, err := client.Converse(ctx, &bedrockruntime.ConverseInput{
-			ModelId: aws.String(modelID), Messages: msgs, System: system, InferenceConfig: inf,
-		})
+		var out *bedrockruntime.ConverseOutput
+		for try := 0; ; try++ {
+			out, err = client.Converse(ctx, &bedrockruntime.ConverseInput{
+				ModelId: aws.String(modelID), Messages: msgs, System: system, InferenceConfig: inf,
+			})
+			if err == nil || try >= 2 || !dropRefused(modelID, inf, err) {
+				break
+			}
+		}
 		if err != nil {
 			return Message{}, Stats{}, bedrockError(ctx, err)
 		}
@@ -126,9 +140,15 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 			inTok, outTok = int(aws.ToInt32(out.Usage.InputTokens)), int(aws.ToInt32(out.Usage.OutputTokens))
 		}
 	} else {
-		out, err := client.ConverseStream(ctx, &bedrockruntime.ConverseStreamInput{
-			ModelId: aws.String(modelID), Messages: msgs, System: system, InferenceConfig: inf,
-		})
+		var out *bedrockruntime.ConverseStreamOutput
+		for try := 0; ; try++ {
+			out, err = client.ConverseStream(ctx, &bedrockruntime.ConverseStreamInput{
+				ModelId: aws.String(modelID), Messages: msgs, System: system, InferenceConfig: inf,
+			})
+			if err == nil || try >= 2 || !dropRefused(modelID, inf, err) {
+				break
+			}
+		}
 		if err != nil {
 			return Message{}, Stats{}, bedrockError(ctx, err)
 		}
@@ -282,4 +302,44 @@ func StartOfDay() time.Time {
 func SpentToday() float64 {
 	total, _ := SpendSince(StartOfDay())
 	return total
+}
+
+// Some models refuse sampling settings (reasoning models such as Amazon Ergo
+// reject temperature). When Bedrock says so, the setting is dropped for that
+// model and the call is retried; later calls in this process leave it out.
+var (
+	refusedMu sync.Mutex
+	refused   = map[string]map[string]bool{} // model id -> refused fields
+	reRefused = regexp.MustCompile(`(?i)doesn't support the (\w+) field|(\w+) is not supported|unsupported (?:parameter|field):? ?(\w+)`)
+)
+
+// dropRefused removes the settings a model refuses from inf. With an error,
+// it first learns which setting that was, and reports whether anything
+// changed (so the call is worth retrying).
+func dropRefused(modelID string, inf *types.InferenceConfiguration, err error) bool {
+	refusedMu.Lock()
+	defer refusedMu.Unlock()
+	if err != nil {
+		m := reRefused.FindStringSubmatch(err.Error())
+		if m == nil {
+			return false
+		}
+		field := strings.ToLower(strings.Join(m[1:], ""))
+		field = strings.ReplaceAll(field, "_", "")
+		if field != "temperature" && field != "topp" {
+			return false
+		}
+		if refused[modelID] == nil {
+			refused[modelID] = map[string]bool{}
+		}
+		refused[modelID][field] = true
+	}
+	changed := false
+	if refused[modelID]["temperature"] && inf.Temperature != nil {
+		inf.Temperature, changed = nil, true
+	}
+	if refused[modelID]["topp"] && inf.TopP != nil {
+		inf.TopP, changed = nil, true
+	}
+	return changed
 }
