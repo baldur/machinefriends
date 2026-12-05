@@ -1,0 +1,661 @@
+package worker
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/baldur/machinefriends/internal/agent"
+	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/llm"
+	"github.com/baldur/machinefriends/internal/queue"
+	"github.com/baldur/machinefriends/internal/tools"
+	"github.com/baldur/machinefriends/internal/ui"
+)
+
+// Data tasks work on input files attached at submit time (copied into the
+// task's folder, so the model sees a fixed snapshot). The contract says how:
+//
+//	per_item: one result per input file with the contract's fields (e.g.
+//	          label: "kayak|canoe|sup|none"), written to out/results.jsonl
+//	          and out/results.csv. Images go to a vision model.
+//	whole:    one result from all inputs together (a summary, a comparison),
+//	          written to out/result.md.
+//
+// Evaluation checks per-item results mechanically (every item done, values
+// allowed) and has a second model judge a sample of items itself. With
+// --rigor thorough a second model does its own pass over every item, and the
+// agreement between the two is the strongest evidence.
+
+const (
+	maxItemChars  = 8000  // text per item sent to the model
+	maxWholeChars = 60000 // text of all inputs together
+	maxWholeImgs  = 8
+	evalSample    = 5
+	imageMaxSide  = 1024
+)
+
+func dataContext(t *queue.Task) string {
+	files := queue.InputFiles(t.ID)
+	var b strings.Builder
+	fmt.Fprintf(&b, "The task has %d input file(s)", len(files))
+	images := 0
+	for _, f := range files {
+		if queue.IsImage(f) {
+			images++
+		}
+	}
+	if images > 0 {
+		fmt.Fprintf(&b, ", %d of them images", images)
+	}
+	b.WriteString(":\n")
+	for i, f := range files {
+		if i == 40 {
+			fmt.Fprintf(&b, "  ... and %d more\n", len(files)-40)
+			break
+		}
+		b.WriteString("  " + f + "\n")
+	}
+	b.WriteString(`The work is done either "per_item" (one result per input file, with named fields, e.g. a label for each photo) or "whole" (one result from all inputs together). In the contract, set "mode" and, for per_item, "fields": {"name": "what it holds; for a fixed set of values write them as a|b|c; for numbers write number"}.` + "\n")
+	if len(t.Schema) > 0 {
+		data, _ := json.Marshal(t.Schema)
+		b.WriteString("The person fixed the per-item fields: " + string(data) + ". Use exactly these.\n")
+	}
+	return b.String()
+}
+
+// --- inputs ---
+
+// loadImage returns an input image as base64, scaled down and converted to
+// JPEG with macOS's sips when that helps (photos are large; HEIC isn't
+// accepted by models). Conversions are cached next to the inputs.
+func loadImage(t *queue.Task, rel string) (string, error) {
+	src := filepath.Join(queue.InputsDir(t.ID), rel)
+	cache := filepath.Join(queue.TaskDir(t.ID), "images", strings.ReplaceAll(rel, string(filepath.Separator), "__")+".jpg")
+	if _, err := os.Stat(cache); err != nil {
+		os.MkdirAll(filepath.Dir(cache), 0755)
+		if _, lookErr := exec.LookPath("sips"); lookErr == nil {
+			exec.Command("sips", "-s", "format", "jpeg", "-Z", strconv.Itoa(imageMaxSide), src, "--out", cache).Run()
+		}
+	}
+	path := cache
+	if _, err := os.Stat(cache); err != nil {
+		path = src // no sips: send the original
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(data), nil
+}
+
+func readText(t *queue.Task, rel string, limit int) string {
+	data, err := os.ReadFile(filepath.Join(queue.InputsDir(t.ID), rel))
+	if err != nil {
+		return "(unreadable: " + err.Error() + ")"
+	}
+	if !utf8.Valid(data[:min(len(data), 4096)]) {
+		return "(a binary file)"
+	}
+	return tools.TruncateMiddle(string(data), limit)
+}
+
+// itemMessage is one input file as a message for the model.
+func itemMessage(t *queue.Task, rel, text string) (llm.Message, error) {
+	m := llm.Message{Role: "user"}
+	if queue.IsImage(rel) {
+		img, err := loadImage(t, rel)
+		if err != nil {
+			return m, err
+		}
+		m.Images = []string{img}
+		m.Content = text + "\n\nITEM: " + rel + " (the attached image)"
+		return m, nil
+	}
+	m.Content = text + "\n\nITEM: " + rel + "\n```\n" + readText(t, rel, maxItemChars) + "\n```"
+	return m, nil
+}
+
+// --- per-item results ---
+
+type itemResult struct {
+	Item   string
+	Fields map[string]string
+	Error  string
+}
+
+func resultsPath(id string, pass int) string {
+	name := "results.jsonl"
+	if pass > 0 {
+		name = fmt.Sprintf("results.%d.jsonl", pass+1)
+	}
+	return filepath.Join(queue.OutDir(id), name)
+}
+
+func readResults(path string) map[string]itemResult {
+	out := map[string]itemResult{}
+	f, err := os.Open(path)
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		var raw map[string]string
+		if json.Unmarshal(sc.Bytes(), &raw) != nil || raw["item"] == "" {
+			continue
+		}
+		r := itemResult{Item: raw["item"], Error: raw["_error"], Fields: map[string]string{}}
+		for k, v := range raw {
+			if k != "item" && k != "_error" && k != "_model" {
+				r.Fields[k] = v
+			}
+		}
+		out[r.Item] = r
+	}
+	return out
+}
+
+// allowedValues returns the values a field may take ("a|b|c"), or nil.
+func allowedValues(spec string) []string {
+	spec = strings.TrimSpace(spec)
+	if !strings.Contains(spec, "|") || strings.Contains(spec, " ") && !strings.Contains(spec, " | ") {
+		return nil
+	}
+	var out []string
+	for _, v := range strings.Split(spec, "|") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// checkItem validates a model's answer for one item against the fields and
+// normalises allowed values to their spelling in the contract.
+func checkItem(reply string, fields map[string]string) (map[string]string, string) {
+	var raw map[string]any
+	if !parseJSONReply(reply, &raw) {
+		return nil, "the reply was not a JSON object"
+	}
+	out := map[string]string{}
+	for name, spec := range fields {
+		v, ok := raw[name]
+		if !ok {
+			return nil, fmt.Sprintf("missing field %q", name)
+		}
+		s := strings.TrimSpace(fmt.Sprint(v))
+		if allowed := allowedValues(spec); allowed != nil {
+			match := ""
+			for _, a := range allowed {
+				if strings.EqualFold(a, s) {
+					match = a
+				}
+			}
+			if match == "" {
+				return nil, fmt.Sprintf("field %q is %q; it must be one of %s", name, s, strings.Join(allowed, ", "))
+			}
+			s = match
+		} else if strings.EqualFold(strings.TrimSpace(spec), "number") {
+			if _, err := strconv.ParseFloat(s, 64); err != nil {
+				return nil, fmt.Sprintf("field %q must be a number, got %q", name, s)
+			}
+		}
+		out[name] = s
+	}
+	return out, ""
+}
+
+func fieldsPrompt(fields map[string]string) string {
+	names := make([]string, 0, len(fields))
+	for n := range fields {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	b.WriteString("Reply with JSON only, one object with these fields:\n{")
+	for i, n := range names {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%q: %s", n, fields[n])
+	}
+	b.WriteString("}")
+	return b.String()
+}
+
+// controlled returns errPaused or errCancelled when the worker asked.
+func controlled(id string) error {
+	cur, err := queue.Read(id)
+	if err != nil {
+		return err
+	}
+	switch cur.Control {
+	case "pause":
+		return errPaused
+	case "cancel":
+		return errCancelled
+	}
+	return nil
+}
+
+// runDataTask is the execute stage of a data task.
+func runDataTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, opts map[string]any, onStats func(llm.Stats), fu *fileUI) stageResult {
+	if err := os.MkdirAll(queue.OutDir(t.ID), 0755); err != nil {
+		return plain("failed", err.Error())
+	}
+	if t.Contract == nil || t.Contract.Mode != "per_item" || len(t.Contract.Fields) == 0 {
+		return runWholeData(ctx, t, spec, opts, onStats)
+	}
+	pass := len(t.Passes) // 0: the first pass; 1: a second, independent one
+	path := resultsPath(t.ID, pass)
+	done := readResults(path)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return plain("failed", err.Error())
+	}
+	defer f.Close()
+
+	a := roleAgent(spec, opts, 1)
+	a.OnStats = onStats
+	instruction := executeInstruction(t) + "\n\nDo the task for ONE item: the one below. " + fieldsPrompt(t.Contract.Fields)
+	items := queue.InputFiles(t.ID)
+	ui.Current.SlotBegin(a.Name, fmt.Sprintf("execute · %s · %d items", spec.Name, len(items)), t.Prompt)
+	errorsN := 0
+	for i, item := range items {
+		if _, ok := done[item]; ok {
+			continue
+		}
+		if err := controlled(t.ID); err != nil {
+			return plain(errorOutcome(ctx, err))
+		}
+		fu.progress(fmt.Sprintf("item %d/%d: %s", i+1, len(items), item), 0)
+		m, err := itemMessage(t, item, instruction)
+		if err != nil {
+			return plain("failed", err.Error())
+		}
+		msgs := []llm.Message{m}
+		var fields map[string]string
+		problem := ""
+		for try := 0; try < 2; try++ {
+			reply, err := a.Call(ctx, msgs, nil, false)
+			if err != nil {
+				return plain(errorOutcome(ctx, err))
+			}
+			if fields, problem = checkItem(reply.Content, t.Contract.Fields); problem == "" {
+				break
+			}
+			msgs = append(msgs, llm.Message{Role: "assistant", Content: reply.Content},
+				llm.Message{Role: "user", Content: "That reply can't be used: " + problem + ". " + fieldsPrompt(t.Contract.Fields)})
+		}
+		rec := map[string]string{"item": item, "_model": spec.Name}
+		if problem != "" {
+			rec["_error"] = problem
+			errorsN++
+		}
+		for k, v := range fields {
+			rec[k] = v
+		}
+		line, _ := json.Marshal(rec)
+		f.Write(append(line, '\n'))
+		ui.Current.Print(fmt.Sprintf("%s: %v %s\n", item, fields, problem))
+	}
+	summary := summarizeResults(readResults(path), t.Contract.Fields)
+	if errorsN > 0 {
+		summary += fmt.Sprintf(" (%d unusable replies)", errorsN)
+	}
+	second := t.Rigor == "thorough" && pass == 0
+	return stageResult{"executed", summary, func(t *queue.Task) {
+		t.Passes = append(t.Passes, spec.Name)
+		if second {
+			t.Status, t.Note = queue.StatusQueued, "first pass by "+spec.Name+"; next: a second, independent pass"
+			return
+		}
+		writeCSV(t)
+		t.Result, t.Executor = summary, t.Passes[0]
+		t.Artifacts = []string{filepath.Join(queue.OutDir(t.ID), "results.csv"), resultsPath(t.ID, 0)}
+		t.Stage, t.Status, t.Note = queue.StageEvaluate, queue.StatusQueued, "all items done; next: evaluate"
+	}}
+}
+
+// summarizeResults counts the values of fixed-choice fields.
+func summarizeResults(res map[string]itemResult, fields map[string]string) string {
+	var parts []string
+	for name, spec := range fields {
+		if allowedValues(spec) == nil {
+			continue
+		}
+		counts := map[string]int{}
+		for _, r := range res {
+			if r.Error == "" {
+				counts[r.Fields[name]]++
+			}
+		}
+		var cs []string
+		for v, n := range counts {
+			cs = append(cs, fmt.Sprintf("%s %d", v, n))
+		}
+		sort.Strings(cs)
+		parts = append(parts, name+": "+strings.Join(cs, ", "))
+	}
+	sort.Strings(parts)
+	s := fmt.Sprintf("%d items", len(res))
+	if len(parts) > 0 {
+		s += " · " + strings.Join(parts, " · ")
+	}
+	return s
+}
+
+// writeCSV writes out/results.csv: one row per item, and with two passes
+// the second pass's values and whether they agree.
+func writeCSV(t *queue.Task) {
+	first := readResults(resultsPath(t.ID, 0))
+	var second map[string]itemResult
+	if len(t.Passes) > 1 {
+		second = readResults(resultsPath(t.ID, 1))
+	}
+	names := make([]string, 0, len(t.Contract.Fields))
+	for n := range t.Contract.Fields {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	header := append([]string{"item"}, names...)
+	if second != nil {
+		for _, n := range names {
+			header = append(header, n+"_2")
+		}
+		header = append(header, "agree")
+	}
+	header = append(header, "error")
+	f, err := os.Create(filepath.Join(queue.OutDir(t.ID), "results.csv"))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	w := csv.NewWriter(f)
+	w.Write(header)
+	for _, item := range queue.InputFiles(t.ID) {
+		r := first[item]
+		row := []string{item}
+		for _, n := range names {
+			row = append(row, r.Fields[n])
+		}
+		errText := r.Error
+		if second != nil {
+			r2 := second[item]
+			for _, n := range names {
+				row = append(row, r2.Fields[n])
+			}
+			row = append(row, strconv.FormatBool(agrees(r, r2, t.Contract.Fields)))
+			if r2.Error != "" {
+				errText = strings.TrimSpace(errText + " second pass: " + r2.Error)
+			}
+		}
+		w.Write(append(row, errText))
+	}
+	w.Flush()
+}
+
+// agrees compares two results on their fixed-choice and number fields (free
+// text rarely matches word for word, so it isn't compared).
+func agrees(a, b itemResult, fields map[string]string) bool {
+	if a.Error != "" || b.Error != "" {
+		return false
+	}
+	compared := false
+	for name, spec := range fields {
+		switch {
+		case allowedValues(spec) != nil:
+			compared = true
+			if !strings.EqualFold(a.Fields[name], b.Fields[name]) {
+				return false
+			}
+		case strings.EqualFold(strings.TrimSpace(spec), "number"):
+			compared = true
+			x, _ := strconv.ParseFloat(a.Fields[name], 64)
+			y, _ := strconv.ParseFloat(b.Fields[name], 64)
+			if d := x - y; d > 0.05*max(1, x) || -d > 0.05*max(1, x) {
+				return false
+			}
+		}
+	}
+	return compared
+}
+
+func runWholeData(ctx context.Context, t *queue.Task, spec config.ModelSpec, opts map[string]any, onStats func(llm.Stats)) stageResult {
+	m := llm.Message{Role: "user"}
+	var b strings.Builder
+	b.WriteString(executeInstruction(t) + "\n\nINPUTS:\n")
+	budget := maxWholeChars
+	for _, f := range queue.InputFiles(t.ID) {
+		if queue.IsImage(f) {
+			if len(m.Images) < maxWholeImgs {
+				if img, err := loadImage(t, f); err == nil {
+					m.Images = append(m.Images, img)
+					fmt.Fprintf(&b, "- %s: attached image %d\n", f, len(m.Images))
+					continue
+				}
+			}
+			fmt.Fprintf(&b, "- %s: (image not attached)\n", f)
+			continue
+		}
+		text := readText(t, f, max(500, budget))
+		budget -= len(text)
+		fmt.Fprintf(&b, "\n--- %s ---\n%s\n", f, text)
+	}
+	m.Content = b.String()
+	a := roleAgent(spec, opts, 1)
+	a.OnStats = onStats
+	ui.Current.SlotBegin(a.Name, "execute · "+spec.Name, t.Prompt)
+	reply, err := a.Call(ctx, []llm.Message{m}, nil, true)
+	if err != nil {
+		return plain(errorOutcome(ctx, err))
+	}
+	answer := strings.TrimSpace(agent.ReThink.ReplaceAllString(reply.Content, ""))
+	out := filepath.Join(queue.OutDir(t.ID), "result.md")
+	if err := os.WriteFile(out, []byte(answer+"\n"), 0644); err != nil {
+		return plain("failed", err.Error())
+	}
+	return stageResult{"executed", ui.TruncRunes(answer, 200), func(t *queue.Task) {
+		t.Result, t.Executor, t.Artifacts = answer, spec.Name, []string{out}
+		t.Stage, t.Status, t.Note = queue.StageEvaluate, queue.StatusQueued, "done by "+spec.Name+"; next: evaluate"
+	}}
+}
+
+// --- evaluating per-item results ---
+
+type sampleJudgement struct {
+	Items []struct {
+		Item    string `json:"item"`
+		Correct bool   `json:"correct"`
+		Why     string `json:"why"`
+	} `json:"items"`
+	Summary string `json:"summary"`
+}
+
+// sampleItems picks up to n items, the same ones for the same task.
+func sampleItems(id string, items []string, n int) []string {
+	if len(items) <= n {
+		return items
+	}
+	type scored struct {
+		item  string
+		score uint32
+	}
+	var s []scored
+	for _, it := range items {
+		h := fnv.New32a()
+		h.Write([]byte(id + "/" + it))
+		s = append(s, scored{it, h.Sum32()})
+	}
+	sort.Slice(s, func(i, j int) bool { return s[i].score < s[j].score })
+	out := make([]string, n)
+	for i := range out {
+		out[i] = s[i].item
+	}
+	sort.Strings(out)
+	return out
+}
+
+func runEvaluateItems(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg config.Config, opts map[string]any, onStats func(llm.Stats)) stageResult {
+	items := queue.InputFiles(t.ID)
+	first := readResults(resultsPath(t.ID, 0))
+	var flags, evidence []string
+	missing, failed := 0, 0
+	for _, it := range items {
+		r, ok := first[it]
+		switch {
+		case !ok:
+			missing++
+		case r.Error != "":
+			failed++
+		}
+	}
+	if missing > 0 {
+		flags = append(flags, fmt.Sprintf("%d of %d items have no result", missing, len(items)))
+	}
+	if failed > 0 {
+		flags = append(flags, fmt.Sprintf("%d of %d items got unusable replies", failed, len(items)))
+	}
+	for name, spec := range t.Contract.Fields {
+		if allowedValues(spec) == nil || len(items) < 10 {
+			continue
+		}
+		counts := map[string]int{}
+		for _, r := range first {
+			counts[r.Fields[name]]++
+		}
+		if len(counts) == 1 {
+			flags = append(flags, fmt.Sprintf("every item got the same %s", name))
+		}
+	}
+	agreement := -1.0
+	if len(t.Passes) > 1 {
+		second := readResults(resultsPath(t.ID, 1))
+		agreed := 0
+		for _, it := range items {
+			if agrees(first[it], second[it], t.Contract.Fields) {
+				agreed++
+			}
+		}
+		agreement = float64(agreed) / float64(max(1, len(items)))
+		evidence = append(evidence, fmt.Sprintf("%s and %s agreed on %d of %d items (%.0f%%); disagreements are marked in results.csv",
+			t.Passes[0], t.Passes[1], agreed, len(items), agreement*100))
+	}
+
+	// The evaluator looks at a sample of items itself.
+	sample := sampleItems(t.ID, items, evalSample)
+	var b strings.Builder
+	b.WriteString("You are checking the results of a task done item by item. For each item below, look at the item and decide whether the result given for it is correct according to the contract. Do NOT redo the task beyond checking.\n\n")
+	b.WriteString("TASK:\n" + t.Prompt + "\n\nCONTRACT:\n" + contractText(t.Contract) + "\n")
+	if len(flags) > 0 {
+		b.WriteString("WARNINGS from checking all results automatically:\n- " + strings.Join(flags, "\n- ") + "\n\n")
+	}
+	msg := llm.Message{Role: "user"}
+	for i, it := range sample {
+		r := first[it]
+		result, _ := json.Marshal(r.Fields)
+		if r.Error != "" {
+			result = []byte("(no usable result: " + r.Error + ")")
+		}
+		if queue.IsImage(it) {
+			img, err := loadImage(t, it)
+			if err != nil {
+				continue
+			}
+			msg.Images = append(msg.Images, img)
+			fmt.Fprintf(&b, "ITEM %d: %s (attached image %d)\nRESULT: %s\n\n", i+1, it, len(msg.Images), result)
+		} else {
+			fmt.Fprintf(&b, "ITEM %d: %s\n```\n%s\n```\nRESULT: %s\n\n", i+1, it, readText(t, it, 3000), result)
+		}
+	}
+	b.WriteString(`Reply with JSON only:
+{"items": [{"item": "name", "correct": true | false, "why": "short"}],
+ "summary": "one sentence"}`)
+	msg.Content = b.String()
+	a := roleAgent(spec, opts, 1)
+	a.OnStats = onStats
+	ui.Current.SlotBegin(a.Name, "evaluate · "+spec.Name, t.Prompt)
+	reply, err := a.Call(ctx, []llm.Message{msg}, nil, true)
+	if err != nil {
+		return plain(errorOutcome(ctx, err))
+	}
+	var j sampleJudgement
+	readable := parseJSONReply(reply.Content, &j) && len(j.Items) > 0
+	correct := 0
+	var problems []string
+	for _, it := range j.Items {
+		if it.Correct {
+			correct++
+		} else {
+			problems = append(problems, it.Item+": "+it.Why)
+		}
+	}
+	accuracy := float64(correct) / float64(max(1, len(j.Items)))
+	verdict := queue.VerdictAccepted
+	review := queue.Review{Model: spec.Name, Summary: j.Summary, Problems: problems}
+	switch {
+	case !readable:
+		verdict, review.Verdict, review.Summary = queue.VerdictUncertain, "unreadable", "the evaluation could not be read"
+	case accuracy < 0.5:
+		verdict, review.Verdict = queue.VerdictRejected, "reject"
+	case accuracy < 0.8 || missing+failed > 0:
+		verdict, review.Verdict = queue.VerdictUncertain, "revise"
+	default:
+		review.Verdict = "accept"
+	}
+	if readable {
+		evidence = append(evidence, fmt.Sprintf("%s checked %d sampled items: %d correct", spec.Name, len(j.Items), correct))
+	}
+	if agreement >= 0 && agreement < 0.8 && verdict == queue.VerdictAccepted {
+		verdict = queue.VerdictUncertain // the two passes disagree too often
+	}
+	ui.Current.Print(fmt.Sprintf("\nevaluation by %s: %s (%d/%d sampled items correct)\n", spec.Name, verdict, correct, len(j.Items)))
+
+	// A rejection goes to a stronger executor, from scratch, while there is one.
+	stronger := strengthOf(cfg, t.Executor) + 1
+	redo := verdict == queue.VerdictRejected && stronger <= cfg.MaxStrength()
+	if redo {
+		for i := range t.Passes {
+			os.Remove(resultsPath(t.ID, i))
+		}
+	}
+	return stageResult{review.Verdict, review.Summary, func(t *queue.Task) {
+		t.Reviews = append(t.Reviews, review)
+		if redo {
+			t.MinStrength = max(t.MinStrength, stronger)
+			t.Passes, t.Result, t.Artifacts = nil, "", nil
+			t.Feedback = "An earlier attempt was rejected: " + review.Summary + "\n- " + strings.Join(problems, "\n- ")
+			t.Stage, t.Status, t.Note = queue.StageExecute, queue.StatusQueued, fmt.Sprintf("rejected by %s; a model of strength %d+ starts over", spec.Name, stronger)
+			return
+		}
+		finalize(t, verdict, flags, false, cfg)
+		t.Evidence = append(evidence, t.Evidence...)
+		switch {
+		case agreement >= 0:
+			t.Confidence = clampConfidence(t.Confidence + (agreement-0.85)*0.6)
+		case readable:
+			t.Confidence = clampConfidence(t.Confidence + (accuracy-0.9)*0.5)
+		}
+		if t.Status == queue.StatusFailed {
+			return
+		}
+		t.Status = queue.StatusDone
+	}}
+}
+
+func clampConfidence(c float64) float64 {
+	return min(0.95, max(0.05, float64(int(c*100+0.5))/100))
+}

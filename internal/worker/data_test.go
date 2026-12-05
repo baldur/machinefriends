@@ -1,0 +1,173 @@
+package worker
+
+import (
+	"encoding/csv"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/llm"
+	"github.com/baldur/machinefriends/internal/queue"
+	"github.com/baldur/machinefriends/internal/testkit"
+)
+
+// runData queues a data task with the given input files and runs its stages.
+func runData(t *testing.T, task *queue.Task, files map[string][]byte, replies ...llm.Message) (*queue.Task, *testkit.FakeOllama) {
+	t.Helper()
+	cfg := testkit.Home(t)
+	cfg.Models = []config.ModelSpec{{Name: "fake", Model: "fakemodel", Strength: 2, Ctx: 8000, Vision: true}}
+	config.Save(cfg)
+	f := testkit.StartFake(t, "fakemodel", replies...)
+	testkit.UseCapture(t)
+	task.ID, task.Kind, task.Project = queue.NewTaskID(), queue.KindData, t.TempDir()
+	for name, data := range files {
+		p := filepath.Join(queue.InputsDir(task.ID), name)
+		os.MkdirAll(filepath.Dir(p), 0755)
+		os.WriteFile(p, data, 0644)
+	}
+	if err := queue.Add(task); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := runMore(t, task.ID)
+	return got, f
+}
+
+func readCSV(t *testing.T, id string) [][]string {
+	t.Helper()
+	f, err := os.Open(filepath.Join(queue.OutDir(id), "results.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rows, _ := csv.NewReader(f).ReadAll()
+	return rows
+}
+
+var reviews = map[string][]byte{"a.txt": []byte("I love it"), "b.txt": []byte("terrible, broke on day one"), "c.txt": []byte("it's fine")}
+
+func TestDataTaskPerItem(t *testing.T) {
+	got, f := runData(t, &queue.Task{Prompt: "classify the sentiment of each review", Rigor: "quick",
+		Schema: map[string]string{"sentiment": "positive|negative|neutral"}}, reviews,
+		msg(`{"decision":"accept","confidence":0.9,"contract":{"goal":"label each review","mode":"whole"}}`),
+		msg(`{"sentiment": "Positive"}`),
+		msg(`{"sentiment": "bad"}`), msg(`{"sentiment": "negative"}`), // an invalid value is asked again
+		msg(`{"sentiment": "neutral"}`),
+		msg(`{"items":[{"item":"a.txt","correct":true},{"item":"b.txt","correct":true},{"item":"c.txt","correct":true}],"summary":"all right"}`),
+	)
+	if got.Status != queue.StatusDone || got.Verdict != queue.VerdictAccepted {
+		t.Fatalf("task = %s %s (%s)", got.Status, got.Verdict, roles(got))
+	}
+	if got.Contract.Mode != "per_item" || got.Contract.Fields["sentiment"] == "" {
+		t.Errorf("the submitter's schema decides the per-item fields: %+v", got.Contract)
+	}
+	rows := readCSV(t, got.ID)
+	if len(rows) != 4 || rows[1][1] != "positive" || rows[2][1] != "negative" || rows[3][1] != "neutral" {
+		t.Errorf("results.csv = %v", rows)
+	}
+	if !strings.Contains(got.Result, "negative 1, neutral 1, positive 1") || len(got.Artifacts) != 2 {
+		t.Errorf("result %q, artifacts %v", got.Result, got.Artifacts)
+	}
+	reqs := f.RequestsFor("fakemodel")
+	if eval := fmt.Sprint(reqs[len(reqs)-1]["messages"]); !strings.Contains(eval, "broke on day one") || !strings.Contains(eval, `"negative"`) {
+		t.Error("the evaluator should see sampled items and their results")
+	}
+	if !strings.Contains(strings.Join(got.Evidence, " "), "3 sampled items: 3 correct") {
+		t.Errorf("evidence = %v", got.Evidence)
+	}
+}
+
+func TestDataTaskSecondPassAgreement(t *testing.T) {
+	got, _ := runData(t, &queue.Task{Prompt: "classify", Rigor: "thorough", Assessed: true,
+		Contract: &queue.Contract{Goal: "classify", Mode: "per_item", Fields: map[string]string{"sentiment": "positive|negative|neutral"}}}, reviews,
+		msg(`{"sentiment":"positive"}`), msg(`{"sentiment":"negative"}`), msg(`{"sentiment":"neutral"}`),
+		msg(`{"sentiment":"positive"}`), msg(`{"sentiment":"negative"}`), msg(`{"sentiment":"positive"}`), // disagrees on c
+		msg(`{"items":[{"item":"a.txt","correct":true},{"item":"b.txt","correct":true},{"item":"c.txt","correct":true}]}`),
+	)
+	if roles(got) != "execute:executed execute:executed evaluate:accept" {
+		t.Fatalf("thorough per-item tasks get two passes: %s", roles(got))
+	}
+	if got.Verdict != queue.VerdictUncertain || !strings.Contains(strings.Join(got.Evidence, " "), "agreed on 2 of 3 items") {
+		t.Errorf("two passes agreeing on 2 of 3 should leave it uncertain: %s %v", got.Verdict, got.Evidence)
+	}
+	rows := readCSV(t, got.ID)
+	if rows[0][len(rows[0])-2] != "agree" || rows[3][len(rows[3])-2] != "false" || rows[1][len(rows[1])-2] != "true" {
+		t.Errorf("results.csv should mark disagreements: %v", rows)
+	}
+}
+
+func TestImageItemsGoToAVisionModel(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82")
+	got, f := runData(t, &queue.Task{Prompt: "is there a boat?", Assessed: true,
+		Contract: &queue.Contract{Goal: "boat or not", Mode: "per_item", Fields: map[string]string{"boat": "yes|no"}}},
+		map[string][]byte{"p1.png": png}, msg(`{"boat":"no"}`), msg(`{"items":[{"item":"p1.png","correct":true}]}`))
+	if !got.NeedsVision() {
+		t.Error("image inputs need vision")
+	}
+	reqs := f.RequestsFor("fakemodel")
+	msgs := reqs[0]["messages"].([]any)
+	if imgs, _ := msgs[0].(map[string]any)["images"].([]any); len(imgs) != 1 {
+		t.Errorf("the image should be sent to the model: %v", msgs[0])
+	}
+	if got.Verdict != queue.VerdictAccepted {
+		t.Errorf("verdict = %s (%s)", got.Verdict, roles(got))
+	}
+
+	// The scheduler only gives such work to models that can see, and keeps
+	// vision-only models for it.
+	cfg, _ := config.Load()
+	cfg.Models = []config.ModelSpec{testkit.Spec("text", 2, false), {Name: "eyes", Model: "eyes", Strength: 2, Vision: true, VisionOnly: true}}
+	img := &queue.Task{ID: got.ID, Kind: queue.KindData, Stage: queue.StageExecute, Created: time.Now()}
+	if s, _, _ := chooseModel(img, cfg, MachineState{}, 1, true, true, 0); s == nil || s.Name != "eyes" {
+		t.Errorf("image work should go to the vision model, got %v", s)
+	}
+	text := &queue.Task{Kind: queue.KindAgent, Stage: queue.StageExecute, Created: time.Now()}
+	if s, _, _ := chooseModel(text, cfg, MachineState{}, 1, true, true, 0); s == nil || s.Name != "text" {
+		t.Errorf("text work must not use a vision-only model, got %v", s)
+	}
+	cfg.Models = cfg.Models[:1]
+	if _, status, note := chooseModel(img, cfg, MachineState{}, 1, true, true, 0); status != queue.StatusBlocked || !strings.Contains(note, "see images") {
+		t.Errorf("with no vision model the task is blocked and says why: %s %q", status, note)
+	}
+}
+
+func TestCheckItem(t *testing.T) {
+	fields := map[string]string{"label": "kayak|canoe|sup|none", "people": "number", "note": "a short description"}
+	got, problem := checkItem(`sure: {"label":"Kayak","people":2,"note":"red"}`, fields)
+	if problem != "" || got["label"] != "kayak" || got["people"] != "2" {
+		t.Errorf("got %v %q", got, problem)
+	}
+	for reply, want := range map[string]string{
+		`{"label":"boat","people":1,"note":"x"}`:    "must be one of",
+		`{"label":"sup","people":"lots","note":""}`: "must be a number",
+		`{"label":"sup","note":""}`:                 "missing field",
+		`no json here`:                              "not a JSON object",
+	} {
+		if _, p := checkItem(reply, fields); !strings.Contains(p, want) {
+			t.Errorf("%s: problem %q, want %q", reply, p, want)
+		}
+	}
+	if allowedValues("a short description, e.g. red|blue") != nil {
+		t.Error("free text mentioning | isn't a fixed choice")
+	}
+}
+
+func TestThoroughNeedsTwoEvaluators(t *testing.T) {
+	got, _ := runQueued(t, &queue.Task{Prompt: "what is 2+2?", Project: t.TempDir(), Kind: queue.KindChat, Assessed: true, Rigor: "thorough"}, "fakemodel",
+		msg("4"), msg(`{"verdict":"accept","summary":"right"}`), msg(`{"verdict":"accept","summary":"also right"}`))
+	if roles(got) != "execute:executed evaluate:accepted evaluate:accepted" || got.Verdict != queue.VerdictAccepted || len(got.Reviews) != 2 {
+		t.Fatalf("%s %s", roles(got), got.Verdict)
+	}
+	if !strings.Contains(strings.Join(got.Evidence, " "), "second evaluator") || len(got.Judged) != 0 {
+		t.Errorf("evidence = %v, judged = %v", got.Evidence, got.Judged)
+	}
+	second := &queue.Task{Kind: queue.KindChat, Stage: queue.StageEvaluate, Executor: "small", Judged: []string{"big"}, Created: time.Now()}
+	cfg, _ := config.Load()
+	cfg.Models = []config.ModelSpec{testkit.Spec("small", 2, false), testkit.Spec("big", 3, false), testkit.Spec("other", 3, false)}
+	if s, _, _ := chooseModel(second, cfg, MachineState{}, 1, true, true, 0); s == nil || s.Name != "other" {
+		t.Errorf("the second evaluator must differ from the first, got %v", s)
+	}
+}

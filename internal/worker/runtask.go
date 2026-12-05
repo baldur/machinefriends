@@ -158,8 +158,12 @@ func RunTask(id, specName string) error {
 		res = runUnderstand(ctx, t, spec, cfg, opts, onStats)
 	case stage == queue.StageConfirm:
 		res = runConfirm(ctx, t, spec, cfg, opts, onStats)
+	case stage == queue.StageEvaluate && t.Kind == queue.KindData && t.Contract != nil && t.Contract.Mode == "per_item":
+		res = runEvaluateItems(ctx, t, spec, cfg, opts, onStats)
 	case stage == queue.StageEvaluate:
 		res = runEvaluate(ctx, t, spec, cfg, opts, onStats)
+	case t.Kind == queue.KindData:
+		res = runDataTask(ctx, t, spec, opts, onStats, fu)
 	case t.Kind == queue.KindChat:
 		res = runChatTask(ctx, t, spec, opts, onStats)
 	default:
@@ -188,6 +192,7 @@ func RunTask(id, specName string) error {
 		if a := t.LastAttempt(); a != nil {
 			a.Ended, a.Outcome, a.Summary = time.Now(), outcome, summary
 			a.InTok, a.OutTok, a.Cost = usage.in, usage.out, usage.cost
+			a.Options = llm.SentOptions(spec.Model, a.Options) // what the model really got
 		}
 		t.PID, t.Control = 0, ""
 		if apply != nil {
@@ -345,6 +350,13 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 	}
 	startTip, _ := tools.RunGit(wt, "rev-parse", "HEAD")
 	startTip = strings.TrimSpace(startTip)
+	if cfg.Sandbox && tools.SandboxAvailable() {
+		gitDir, _ := tools.RunGit(wt, "rev-parse", "--absolute-git-dir")
+		tools.Current = tools.TaskSandbox(wt, strings.TrimSpace(gitDir), config.Home(), queue.LoadProjectConfig(t.Project).Network)
+		defer func() { tools.Current = nil }()
+		ui.Say("  commands run in a sandbox (writes only to the worktree, network %s)\n",
+			map[bool]string{true: "allowed by the project", false: "only to this machine"}[tools.Current.Network])
+	}
 
 	a := roleAgent(spec, opts, cfg.Worker.MaxTurns)
 	a.OnStats = onStats

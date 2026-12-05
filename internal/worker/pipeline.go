@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -102,6 +103,13 @@ func contractText(c *queue.Contract) string {
 	if len(c.Needs) > 0 {
 		fmt.Fprintf(&b, "Needs: %s\n", strings.Join(c.Needs, ", "))
 	}
+	if c.Mode != "" {
+		fmt.Fprintf(&b, "Mode: %s\n", c.Mode)
+	}
+	if len(c.Fields) > 0 {
+		data, _ := json.Marshal(c.Fields)
+		fmt.Fprintf(&b, "Fields per item: %s\n", data)
+	}
 	return b.String()
 }
 
@@ -111,6 +119,8 @@ func kindContext(t *queue.Task) string {
 	switch t.Kind {
 	case queue.KindChat:
 		b.WriteString("The result will be a written reply (text) to the task.\n")
+	case queue.KindData:
+		b.WriteString(dataContext(t))
 	default:
 		b.WriteString("The work will be done as changes to the files of this project, in a separate git worktree, and reviewed by a person.\n")
 		b.WriteString(agent.EnvironmentInfo() + "\n")
@@ -218,6 +228,14 @@ func runUnderstand(ctx context.Context, t *queue.Task, spec config.ModelSpec, cf
 		return plain(errorOutcome(ctx, err))
 	}
 	d := parseUnderstanding(reply, t.Prompt)
+	if t.Kind == queue.KindData {
+		if len(t.Schema) > 0 {
+			d.Contract.Mode, d.Contract.Fields = "per_item", t.Schema
+		}
+		if d.Contract.Mode != "per_item" || len(d.Contract.Fields) == 0 {
+			d.Contract.Mode, d.Contract.Fields = "whole", nil
+		}
+	}
 	ui.Current.Print(fmt.Sprintf("\nunderstanding: %s (confidence %.2f): %s\n%s", d.Decision, d.Confidence, d.Reason, contractText(d.Contract)))
 	switch d.Decision {
 	case "split":
@@ -460,7 +478,7 @@ func runEvaluate(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg 
 	result := t.Result
 	var flags []string
 	changes := false
-	if t.Kind != queue.KindChat {
+	if t.Kind == queue.KindAgent {
 		diff, names := diffOf(t)
 		changes = strings.TrimSpace(diff) != ""
 		flags = inspectDiff(diff, names)
@@ -483,7 +501,13 @@ func runEvaluate(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg 
 		ui.Current.Print("  - " + p + "\n")
 	}
 	finish := func(t *queue.Task, verdict string) {
+		second := len(t.Judged) > 0 && verdict == queue.VerdictAccepted
 		finalize(t, verdict, flags, changes, cfg)
+		if second {
+			t.Confidence = clampConfidence(t.Confidence + 0.1)
+			t.Evidence = append(t.Evidence, "a second evaluator ("+strings.Join(t.Judged, ", ")+") also accepted it")
+		}
+		t.Judged = nil
 	}
 	addReview := func(t *queue.Task) {
 		t.Reviews = append(t.Reviews, review)
@@ -494,6 +518,13 @@ func runEvaluate(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg 
 	switch {
 	case !ok:
 		return stageResult{"uncertain", review.Summary, func(t *queue.Task) { addReview(t); finish(t, queue.VerdictUncertain) }}
+	case e.Verdict == "accept" && t.Rigor == "thorough" && len(t.Judged) == 0:
+		// Thorough: an acceptance needs a second, independent evaluator.
+		return stageResult{"accepted", e.Summary, func(t *queue.Task) {
+			addReview(t)
+			t.Judged = append(t.Judged, spec.Name)
+			t.Status, t.Note = queue.StatusQueued, "accepted by "+spec.Name+"; a second evaluator checks"
+		}}
 	case e.Verdict == "accept":
 		return stageResult{"accepted", e.Summary, func(t *queue.Task) { addReview(t); finish(t, queue.VerdictAccepted) }}
 	case e.Verdict == "revise":
@@ -504,13 +535,14 @@ func runEvaluate(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg 
 				return
 			}
 			t.Rounds["revise"]++
+			t.Judged = nil
 			t.Feedback = "- " + strings.Join(e.Problems, "\n- ")
 			t.Stage, t.Status, t.Note = queue.StageExecute, queue.StatusQueued, fmt.Sprintf("sent back by %s (revision %d of %d)", spec.Name, t.Rounds["revise"], cfg.Worker.MaxRevisions)
 		}}
 	}
 	// reject: a stronger executor starts over, if there is one.
 	stronger := strengthOf(cfg, t.Executor) + 1
-	if stronger <= cfg.MaxStrength() && t.Kind != queue.KindChat && t.Branch != "" && t.Base != "" {
+	if stronger <= cfg.MaxStrength() && t.Kind == queue.KindAgent && t.Branch != "" && t.Base != "" {
 		RemoveWorktree(t)
 		tools.RunGit(t.Project, "branch", "-f", t.Branch, t.Base)
 	}
@@ -521,6 +553,7 @@ func runEvaluate(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg 
 			return
 		}
 		t.MinStrength = max(t.MinStrength, stronger)
+		t.Judged = nil
 		t.Feedback = "An earlier attempt was rejected: " + e.Summary
 		if len(e.Problems) > 0 {
 			t.Feedback += "\n- " + strings.Join(e.Problems, "\n- ")
@@ -609,22 +642,27 @@ func confidence(t *queue.Task, flags []string, cfg config.Config) (float64, []st
 	if t.Verdict == queue.VerdictRejected {
 		c = 0.1 // the evidence explains the rejection; it isn't a result to use
 	}
-	return min(0.95, max(0.05, float64(int(c*100+0.5))/100)), ev
+	return clampConfidence(c), ev
 }
 
 // sortByIndependence orders candidates for a checking role: a different
-// family from the model being checked first, then a different model, then
-// that model itself; otherwise keeping the given order.
-func sortByIndependence(specs []config.ModelSpec, avoid string, cfg config.Config) {
-	if avoid == "" {
+// family from the models being checked first, then a different model of the
+// same family, then those models themselves; otherwise keeping the order.
+func sortByIndependence(specs []config.ModelSpec, avoid []string, cfg config.Config) {
+	if len(avoid) == 0 {
 		return
 	}
-	fam := familyOf(cfg, avoid)
+	fams := map[string]bool{}
+	for _, a := range avoid {
+		if a != "" {
+			fams[familyOf(cfg, a)] = true
+		}
+	}
 	rank := func(s config.ModelSpec) int {
 		switch {
-		case s.Name == avoid:
+		case slices.Contains(avoid, s.Name):
 			return 2
-		case s.ModelFamily() == fam:
+		case fams[s.ModelFamily()]:
 			return 1
 		}
 		return 0

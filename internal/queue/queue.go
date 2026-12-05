@@ -40,6 +40,7 @@ const (
 	KindAgent   = "agent"   // coding work in a git worktree of the project
 	KindChat    = "chat"    // a question; the answer is the result
 	KindCommand = "command" // run a command (e.g. a nightshift job) when the machine is free
+	KindData    = "data"    // work on input files (text or images); results are files
 )
 
 // Pipeline stages. A task (other than a command) goes through them in
@@ -69,6 +70,10 @@ type Contract struct {
 	Output  string   `json:"output,omitempty"`  // what the result looks like
 	Success []string `json:"success,omitempty"` // criteria the evaluator checks
 	Needs   []string `json:"needs,omitempty"`   // capabilities, e.g. "vision"
+	// Data tasks: "per_item" (one result per input file, with Fields) or
+	// "whole" (one result from all inputs together).
+	Mode   string            `json:"mode,omitempty"`
+	Fields map[string]string `json:"fields,omitempty"` // per-item result fields: description, "a|b|c" or "number"
 }
 
 // Review is one evaluation of a result.
@@ -140,6 +145,12 @@ type Task struct {
 	Feedback      string                    `json:"feedback,omitempty"`       // the evaluator's notes for the next execution
 	Objection     string                    `json:"objection,omitempty"`      // why the confirmer disagreed with the last contract
 	UnderstandMin int                       `json:"understand_min,omitempty"` // strength needed to write the contract
+	Inputs        []string                  `json:"inputs,omitempty"`         // what was attached (copied to TaskDir/inputs)
+	Schema        map[string]string         `json:"schema,omitempty"`         // per-item result fields given by the submitter
+	Artifacts     []string                  `json:"artifacts,omitempty"`      // result files
+	Judged        []string                  `json:"judged,omitempty"`         // models that evaluated the current result
+	Passes        []string                  `json:"passes,omitempty"`         // models that did per-item passes (thorough: two)
+	Decision      string                    `json:"decision,omitempty"`       // the submitter's judgement: good or bad (apply, discard, mark)
 	Checks        string                    `json:"checks,omitempty"`         // "passed", "none" (code tasks)
 	Reviews       []Review                  `json:"reviews,omitempty"`
 	Verdict       string                    `json:"verdict,omitempty"`
@@ -334,6 +345,9 @@ type ProjectConfig struct {
 	Exec  []string `json:"exec,omitempty"`  // command prefixes tasks may run, e.g. "pnpm test"
 	Model string   `json:"model,omitempty"` // default model spec for this project
 	Test  string   `json:"test,omitempty"`  // checks a task must pass before it may finish
+	// Network lets a task's commands (tests, builds) reach the internet,
+	// e.g. to download dependencies. Off by default: only this machine.
+	Network bool `json:"network,omitempty"`
 }
 
 // TestCommand is what an unattended task must pass before <done> counts:
@@ -380,4 +394,56 @@ func GitRoot(dir string) (string, error) {
 		return "", errors.New("not inside a git repository")
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// Image file extensions vision models can take (after conversion).
+var imageExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".heic": true, ".heif": true, ".tif": true, ".tiff": true, ".bmp": true}
+
+func IsImage(path string) bool { return imageExts[strings.ToLower(filepath.Ext(path))] }
+
+func InputsDir(id string) string { return filepath.Join(TaskDir(id), "inputs") }
+func OutDir(id string) string    { return filepath.Join(TaskDir(id), "out") }
+
+// InputFiles lists a task's input files (relative to InputsDir), sorted,
+// without hidden files.
+func InputFiles(id string) []string {
+	root := InputsDir(id)
+	var out []string
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") && p != root {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.IsDir() {
+			rel, _ := filepath.Rel(root, p)
+			out = append(out, rel)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
+// NeedsVision reports whether the task's work involves looking at images.
+func (t *Task) NeedsVision() bool {
+	if t.Contract != nil {
+		for _, n := range t.Contract.Needs {
+			if strings.Contains(strings.ToLower(n), "vision") || strings.Contains(strings.ToLower(n), "image") {
+				return true
+			}
+		}
+	}
+	if t.Kind == KindData {
+		for _, f := range InputFiles(t.ID) {
+			if IsImage(f) {
+				return true
+			}
+		}
+	}
+	return false
 }

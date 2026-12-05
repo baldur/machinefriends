@@ -178,6 +178,13 @@ func TestOllamaCloudModelsCountAsCloud(t *testing.T) {
 	}
 }
 
+func TestContractTextShowsDataFields(t *testing.T) {
+	text := contractText(&queue.Contract{Goal: "label", Mode: "per_item", Fields: map[string]string{"colour": "red|blue"}})
+	if !strings.Contains(text, "Mode: per_item") || !strings.Contains(text, `"colour":"red|blue"`) {
+		t.Errorf("the confirmer and evaluator must see the per-item fields:\n%s", text)
+	}
+}
+
 func TestSplitVerdictIsTheWeakestPart(t *testing.T) {
 	parent := &queue.Task{}
 	splitVerdict(parent, []*queue.Task{
@@ -197,7 +204,7 @@ func runMore(t *testing.T, id string, replies ...llm.Message) (*queue.Task, *tes
 	if len(replies) > 0 {
 		f = testkit.StartFake(t, "fakemodel", replies...)
 	}
-	advancing := map[string]bool{"understood": true, "confirmed": true, "executed": true, "revise": true}
+	advancing := map[string]bool{"understood": true, "confirmed": true, "executed": true, "revise": true, "accepted": true}
 	for i := 0; i < 12; i++ {
 		cur, _ := queue.Read(id)
 		if cur.Status != queue.StatusQueued {

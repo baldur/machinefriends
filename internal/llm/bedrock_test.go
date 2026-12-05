@@ -147,6 +147,12 @@ func TestBedrockDropsSettingsAModelRefuses(t *testing.T) {
 	if got := *f.calls[1].InferenceConfig.MaxTokens; got != 8192 {
 		t.Errorf("num_predict from config.json (a float) should set the reply limit, got %d", got)
 	}
+	if sent := SentOptions(model, req.Options); sent["temperature"] != nil || sent["top_p"] != 0.9 || sent["num_predict"] == nil {
+		t.Errorf("the record should show what was sent: %v", sent)
+	}
+	if sent := SentOptions(model, map[string]any{"top_k": 20, "seed": 1}); len(sent) != 0 {
+		t.Errorf("Bedrock doesn't take top_k or seed: %v", sent)
+	}
 	if _, _, err := Complete(context.Background(), req, nil); err != nil || len(f.calls) != 3 {
 		t.Errorf("later calls should leave temperature out straight away: %d calls, %v", len(f.calls), err)
 	}

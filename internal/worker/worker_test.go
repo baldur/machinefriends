@@ -248,7 +248,7 @@ func runQueued(t *testing.T, task *queue.Task, model string, replies ...llm.Mess
 	if err := queue.Add(task); err != nil {
 		t.Fatal(err)
 	}
-	advancing := map[string]bool{"understood": true, "confirmed": true, "executed": true, "revise": true}
+	advancing := map[string]bool{"understood": true, "confirmed": true, "executed": true, "revise": true, "accepted": true}
 	for i := 0; i < 12; i++ {
 		if err := RunTask(task.ID, "fake"); err != nil {
 			t.Fatal(err)

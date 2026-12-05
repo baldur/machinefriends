@@ -1,7 +1,9 @@
 package llm
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -207,8 +209,9 @@ func bedrockError(ctx context.Context, err error) error {
 func toBedrockMessages(in []Message) ([]types.SystemContentBlock, []types.Message) {
 	var system []types.SystemContentBlock
 	type turn struct {
-		role types.ConversationRole
-		text []string
+		role   types.ConversationRole
+		text   []string
+		images []types.ContentBlock
 	}
 	var turns []turn
 	for _, m := range in {
@@ -226,23 +229,27 @@ func toBedrockMessages(in []Message) ([]types.SystemContentBlock, []types.Messag
 		if m.Role == "tool" {
 			content = "[tool result: " + m.ToolName + "]\n" + content
 		}
-		if content == "" {
+		images := imageBlocks(m.Images)
+		if content == "" && len(images) == 0 {
 			continue
 		}
 		if n := len(turns); n > 0 && turns[n-1].role == role {
 			turns[n-1].text = append(turns[n-1].text, content)
+			turns[n-1].images = append(turns[n-1].images, images...)
 			continue
 		}
-		turns = append(turns, turn{role, []string{content}})
+		turns = append(turns, turn{role, []string{content}, images})
 	}
 	if len(turns) > 0 && turns[0].role != types.ConversationRoleUser {
-		turns = append([]turn{{types.ConversationRoleUser, []string{"(continue)"}}}, turns...)
+		turns = append([]turn{{types.ConversationRoleUser, []string{"(continue)"}, nil}}, turns...)
 	}
 	var msgs []types.Message
 	for _, t := range turns {
-		msgs = append(msgs, types.Message{Role: t.role, Content: []types.ContentBlock{
-			&types.ContentBlockMemberText{Value: strings.Join(t.text, "\n\n")},
-		}})
+		content := append([]types.ContentBlock{}, t.images...)
+		if text := strings.TrimSpace(strings.Join(t.text, "\n\n")); text != "" {
+			content = append(content, &types.ContentBlockMemberText{Value: text})
+		}
+		msgs = append(msgs, types.Message{Role: t.role, Content: content})
 	}
 	return system, msgs
 }
@@ -342,4 +349,54 @@ func dropRefused(modelID string, inf *types.InferenceConfiguration, err error) b
 		inf.TopP, changed = nil, true
 	}
 	return changed
+}
+
+// SentOptions are the sampling options actually sent for a model: Bedrock
+// takes only temperature, top_p and a reply limit, minus any setting the
+// model refused; Ollama takes them all.
+func SentOptions(model string, opts map[string]any) map[string]any {
+	if !config.IsBedrock(model) || opts == nil {
+		return opts
+	}
+	modelID := strings.TrimPrefix(model, config.BedrockPrefix)
+	refusedMu.Lock()
+	defer refusedMu.Unlock()
+	out := map[string]any{}
+	for k, v := range opts {
+		switch {
+		case k == "temperature" && !refused[modelID]["temperature"],
+			k == "top_p" && !refused[modelID]["topp"],
+			k == "num_predict":
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// imageBlocks turns base64 images into Bedrock image blocks; the format is
+// read from the file's first bytes.
+func imageBlocks(images []string) []types.ContentBlock {
+	var out []types.ContentBlock
+	for _, b64 := range images {
+		data, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil || len(data) < 12 {
+			continue
+		}
+		var format types.ImageFormat
+		switch {
+		case bytes.HasPrefix(data, []byte("\x89PNG")):
+			format = types.ImageFormatPng
+		case bytes.HasPrefix(data, []byte("\xff\xd8")):
+			format = types.ImageFormatJpeg
+		case bytes.HasPrefix(data, []byte("GIF8")):
+			format = types.ImageFormatGif
+		case string(data[8:12]) == "WEBP":
+			format = types.ImageFormatWebp
+		default:
+			continue
+		}
+		out = append(out, &types.ContentBlockMemberImage{Value: types.ImageBlock{Format: format,
+			Source: &types.ImageSourceMemberBytes{Value: data}}})
+	}
+	return out
 }

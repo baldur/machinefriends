@@ -379,6 +379,7 @@ func ExecArgv(ctx context.Context, argv []string) ToolResult {
 func runArgv(ctx context.Context, argv []string) ToolResult {
 	tctx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
+	argv = Current.wrap(argv)
 	c := exec.CommandContext(tctx, argv[0], argv[1:]...)
 	c.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat")
 	SetProcessGroup(c)

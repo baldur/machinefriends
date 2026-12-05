@@ -24,20 +24,22 @@ import (
 // to MachineFriends with `machinefriends submit`.
 
 var Subcommands = map[string]func(args []string) error{
-	"submit":   Submit,
-	"queue":    Queue,
-	"ls":       Queue,
-	"show":     Show,
-	"wait":     Wait,
-	"cancel":   Cancel,
-	"retry":    Retry,
-	"answer":   Answer,
-	"apply":    Apply,
-	"discard":  Discard,
-	"status":   Status,
-	"spend":    Spend,
-	"worker":   cliWorker,
-	"run-task": cliRunTask,
+	"submit":      Submit,
+	"queue":       Queue,
+	"ls":          Queue,
+	"show":        Show,
+	"mark":        Mark,
+	"calibration": Calibration,
+	"wait":        Wait,
+	"cancel":      Cancel,
+	"retry":       Retry,
+	"answer":      Answer,
+	"apply":       Apply,
+	"discard":     Discard,
+	"status":      Status,
+	"spend":       Spend,
+	"worker":      cliWorker,
+	"run-task":    cliRunTask,
 }
 
 const QueueHelp = `work queue:
@@ -49,11 +51,16 @@ const QueueHelp = `work queue:
       --cloud-ok         may use cloud models even if the project says no
       --model NAME       pin a model (a name from config.json, or a model id)
       --compare A,B      send the same task to several models, one task each
-      --kind KIND        agent (default: changes code), chat (an answer)
-                         or command (run what follows --, when the machine is free)
+      --kind KIND        agent (default: changes code), chat (an answer),
+                         data (works on --input files) or command (run what
+                         follows --, when the machine is free)
+      --input PATH       a file or folder for a data task (copied; repeatable)
+      --schema S         per-item result fields for a data task, e.g.
+                         'label=kayak|canoe|sup|none,people=number' or JSON
       --after ID         start from the branch of an earlier task
-      --rigor LEVEL      standard (default: understand, confirm, execute, evaluate)
-                         or quick (no confirm step)
+      --rigor LEVEL      standard (default: understand, confirm, execute, evaluate),
+                         quick (no confirm step) or thorough (a second evaluator
+                         must agree; data tasks get a second model's pass)
       --set ROLE.K=V     a sampling setting for one role, e.g. --set execute.temp=0.9
                          (roles: understand, confirm, execute, evaluate; repeatable)
       --wait             wait for the verdict, then print the task (exit code below)
@@ -65,6 +72,10 @@ const QueueHelp = `work queue:
       6 failed/blocked/cancelled, 7 timed out
   machinefriends queue [--all]           list tasks (finished ones from the last day)
   machinefriends show ID [--log|--json]  contract, verdict and evidence, attempts, result
+  machinefriends mark ID good|bad        say whether a result was right (apply and
+                                         discard count as good and bad by themselves)
+  machinefriends calibration             how well verdicts and confidence matched
+                                         those decisions, per confidence and model
   machinefriends cancel ID               stop a task
   machinefriends retry ID [--stronger|--strength N]  run it again, optionally with a stronger model
   machinefriends answer ID "text"        answer a task's question and queue it again
@@ -81,7 +92,9 @@ func Submit(args []string) error {
 	project := "."
 	var words []string
 	needsValue := map[string]bool{"--project": true, "--title": true, "--priority": true, "--model": true,
-		"--compare": true, "--kind": true, "--after": true, "--rigor": true, "--set": true, "--timeout": true}
+		"--compare": true, "--kind": true, "--after": true, "--rigor": true, "--set": true, "--timeout": true,
+		"--input": true, "--schema": true}
+	var inputs []string
 	wait, asJSON, timeout := false, false, time.Duration(0)
 	for i := 0; i < len(args); i++ {
 		if needsValue[args[i]] && i+1 >= len(args) {
@@ -114,9 +127,17 @@ func Submit(args []string) error {
 			t.Kind = next()
 		case "--rigor":
 			t.Rigor = next()
-			if t.Rigor != "quick" && t.Rigor != "standard" {
-				return fmt.Errorf("--rigor is quick or standard, got %q", t.Rigor)
+			if t.Rigor != "quick" && t.Rigor != "standard" && t.Rigor != "thorough" {
+				return fmt.Errorf("--rigor is quick, standard or thorough, got %q", t.Rigor)
 			}
+		case "--input":
+			inputs = append(inputs, next())
+		case "--schema":
+			schema, err := parseSchema(next())
+			if err != nil {
+				return err
+			}
+			t.Schema = schema
 		case "--set":
 			if err := parseRoleSetting(t, next()); err != nil {
 				return err
@@ -159,7 +180,14 @@ func Submit(args []string) error {
 	if err != nil {
 		return err
 	}
+	if t.Kind == "" && (len(inputs) > 0 || len(t.Schema) > 0) {
+		t.Kind = queue.KindData
+	}
 	switch t.Kind {
+	case queue.KindData:
+		if len(inputs) == 0 {
+			return errors.New("data tasks need files: --input FILE_OR_FOLDER (repeatable)")
+		}
 	case "", queue.KindAgent:
 		t.Kind = queue.KindAgent
 		root, err := queue.GitRoot(abs)
@@ -176,7 +204,7 @@ func Submit(args []string) error {
 			prompt = strings.Join(t.Command, " ")
 		}
 	default:
-		return fmt.Errorf("unknown kind %q (agent, chat or command)", t.Kind)
+		return fmt.Errorf("unknown kind %q (agent, chat, data or command)", t.Kind)
 	}
 	if prompt == "" {
 		return errors.New("what should be done? give the task as an argument or on stdin")
@@ -200,6 +228,21 @@ func Submit(args []string) error {
 		} else {
 			ui.Say(format, args...)
 		}
+	}
+	if len(inputs) > 0 {
+		if t.Kind != queue.KindData {
+			return errors.New("--input is for data tasks (--kind data)")
+		}
+		if len(compare) > 0 {
+			return errors.New("--compare doesn't take --input yet; use --rigor thorough for a second model's pass")
+		}
+		t.ID = queue.NewTaskID()
+		n, err := copyInputs(t, inputs)
+		if err != nil {
+			os.RemoveAll(queue.TaskDir(t.ID))
+			return err
+		}
+		say("copied %d input file(s)\n", n)
 	}
 	var ids []string
 	if len(compare) > 0 {
@@ -577,6 +620,7 @@ func Apply(args []string) error {
 	}
 	queue.Update(t.ID, func(t *queue.Task) error {
 		t.Status, t.Note = queue.StatusDone, "applied to the working tree"
+		t.Decision = "good" // applying is a vote for the result (see calibration)
 		return nil
 	})
 	ui.Say("applied %s to %s as uncommitted changes; review with git diff, then commit\n", t.ID, t.Project)
@@ -596,6 +640,9 @@ func Discard(args []string) error {
 			return errors.New("it is running; cancel it first")
 		}
 		t.Status, t.Note, t.Control = queue.StatusCancelled, "discarded", "cancel"
+		if t.Verdict != "" {
+			t.Decision = "bad" // throwing a finished result away is a vote against it
+		}
 		return nil
 	}); err != nil {
 		return err

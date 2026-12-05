@@ -201,6 +201,14 @@ the cheapest model that is strong enough, preferring local ones.
 | cloud-next | Bedrock qwen3-next-80b | 3 | ~$0.50 / $2.00 (estimate) |
 | cloud-devstral | Bedrock Devstral 2 123B | 4 | $0.48 / $2.40 |
 | cloud-ergo | Bedrock Amazon Ergo 1.0 (open weights, 1.1T, reasoning) | 4 | $1.10 / $3.30 |
+| local-vision | qwen2.5vl:32b (sees images) | 2 | free |
+| cloud-gemma | Bedrock Google Gemma 3 12B (sees images) | 2 | $0.11 / $0.34 |
+| cloud-ministral | Bedrock Mistral Ministral 3 14B (sees images) | 2 | $0.23 / $0.23 |
+
+Models with `"vision": true` can look at images; `"vision_only": true` keeps
+them for work with images (so a 21 GB vision model isn't loaded for code).
+Work on images only goes to vision models; with none allowed, the task is
+blocked and says why.
 
 Prices marked as estimates aren't in the AWS price list API; check your bill
 and adjust `bedrock.prices`.
@@ -236,10 +244,18 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   `--output`, `-c`) are refused.
 - **Files**: the file tools only reach the task's worktree (not `.git` or the
   tool's state).
-- **Not a sandbox**: an allowed test command runs the project's code, and the
-  model wrote some of that code, so `go test` can still do anything your user
-  can. For untrusted work use a sandbox like nightshift's `sandbox.sb` (see
-  [nightshift.md](nightshift.md)); that is the next step for MachineFriends too.
+- **Sandbox**: a test command runs the project's code, which the model partly
+  wrote, so a task's commands run under macOS's `sandbox-exec` (`"sandbox":
+  true`, the default). They may write only to the task's worktree, its git
+  metadata, temporary folders and build caches; they can't read SSH keys, AWS
+  or GitHub credentials, keychains, mail, messages, browser data or other
+  tasks; and they can't reach the network beyond this machine, unless the
+  project says `"network": true` in `.machinefriends.json` (e.g. to download
+  dependencies). MachineFriends' own work (model calls, git commits) runs
+  outside the sandbox. Command tasks (like nightshift, which sandboxes itself)
+  are not sandboxed: they are commands you chose.
+- **Data tasks** send their input files to the model that does the work: keep
+  private files on this Mac with `--local-only`.
 - **Budget**: parallel cloud tasks check the budget independently, so a day can
   overshoot by roughly one reply's worst case per parallel task.
 
@@ -250,7 +266,8 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   "cloud": "never",
   "exec": ["pnpm test", "pnpm --filter web test"],
   "test": "pnpm test",
-  "model": "local-big"
+  "model": "local-big",
+  "network": false
 }
 ```
 
@@ -272,6 +289,54 @@ the command shorter than that (here `NIGHT_RUN_MINUTES=50`).
 
 A new task is queued when the previous one has finished and the interval has
 passed; like every task, it only starts when the machine allows.
+
+## Data tasks: files, images and per-item results
+
+Not all work is code. A data task works on files you attach, and its result
+is files:
+
+```sh
+machinefriends submit --input ~/Pictures/trip \
+  --schema 'boat=kayak|canoe|sup|none,people=number' \
+  "For each photo, which kind of boat is in it and how many people"
+machinefriends submit --input notes/ "Summarise these meeting notes as a list of decisions"
+```
+
+The inputs are copied into the task's folder, so the task works on a fixed
+snapshot. The understand stage decides how the work is done:
+
+- **per item**: one result per input file, with named fields (fixed by
+  `--schema`: `a|b|c` for a fixed set of values, `number`, or a description).
+  Images are converted (HEIC too) and scaled to 1024 px, then sent to a
+  vision model; text files are sent as text. Each reply is checked against
+  the fields and asked again once if it doesn't fit. Results go to
+  `out/results.jsonl` and `out/results.csv` in the task's folder, and the
+  summary counts the values ("boat: kayak 80, canoe 40, none 92").
+- **whole**: one result from all the inputs together, in `out/result.md`.
+
+Evaluation of per-item results checks every item mechanically (all done,
+values allowed, not everything the same) and has another model look at a
+sample of five items itself. With `--rigor thorough`, a second model from
+another family does its own pass over every item; `results.csv` shows both
+answers and whether they agree, and the agreement rate is the main evidence
+for the confidence.
+
+## Rigor
+
+| `--rigor` | what it adds |
+|---|---|
+| `quick` | understand, execute, evaluate (no confirm step) |
+| `standard` (default) | understand, confirm, execute, evaluate |
+| `thorough` | as standard, and an acceptance needs a second, independent evaluator; data tasks get a second model's pass over every item |
+
+## Calibration: do the numbers mean anything?
+
+Your decisions are recorded: `apply` counts as good, `discard` of a finished
+task as bad, and `machinefriends mark ID good|bad` works for any task with a
+verdict (answers, data). `machinefriends calibration` then shows, per
+confidence band, verdict and final evaluator, how often the result was good.
+A well-calibrated 0.85 is good about 85% of the time; if it isn't, the
+evidence weights (in `pipeline.go`) or the evaluators need changing.
 
 ## Comparing models on a coding task
 

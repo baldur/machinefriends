@@ -32,6 +32,13 @@ It has two halves:
   act on it. Code results wait on a branch for your review; nothing is merged
   for you.
 
+  Tasks aren't only code: attach files or folders (`--input`) and a task
+  works on them, for example labelling every photo with a vision model
+  (`--schema 'boat=kayak|canoe|none'`), with a second model's independent pass
+  and the agreement between them as evidence (`--rigor thorough`). Task
+  commands run in a macOS sandbox, and `calibration` shows how well the
+  confidence numbers matched your decisions.
+
 ## Install
 
 Requires Go 1.26+, git and Ollama. Bedrock is optional and uses your AWS

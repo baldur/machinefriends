@@ -19,7 +19,7 @@ import (
 
 // EstimateTokens is a rough token count (about 3 characters per token).
 func EstimateTokens(m Message) int {
-	n := len(m.Content)/3 + 4
+	n := len(m.Content)/3 + 4 + 1600*len(m.Images) // an image costs roughly a page of text
 	for _, tc := range m.ToolCalls {
 		if b, err := json.Marshal(tc.Function.Arguments); err == nil {
 			n += len(b) / 3
@@ -33,6 +33,7 @@ type Message struct {
 	Content   string     `json:"content"`
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"` // native tool calling (assistant)
 	ToolName  string     `json:"tool_name,omitempty"`  // native tool calling (tool result)
+	Images    []string   `json:"images,omitempty"`     // base64 images for vision models (Ollama's field name)
 }
 
 type ToolCall struct {

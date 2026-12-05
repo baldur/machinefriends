@@ -52,16 +52,18 @@ func init() {
 		"exit":    {"/exit", "quit (also Ctrl-D)", func(*session.Session, []string) bool { return true }},
 
 		// The work queue (see `machinefriends --help`).
-		"submit":  {"/submit [flags] TASK", "queue a task for this project (--local-only, --compare a,b, --kind chat...)", queueCmd(cli.Submit)},
-		"queue":   {"/queue [--all]", "show the work queue (ctrl-w in the full-screen view)", cmdQueue},
-		"task":    {"/task ID [--log]", "a queued task: attempts, result, branch", queueCmd(cli.Show)},
-		"cancel":  {"/cancel ID", "stop a queued or running task", queueCmd(cli.Cancel)},
-		"retry":   {"/retry ID [--stronger]", "queue a task again", queueCmd(cli.Retry)},
-		"answer":  {"/answer ID TEXT", "answer a task's question", queueCmd(cli.Answer)},
-		"apply":   {"/apply ID", "apply a reviewed task's changes to the project", queueCmd(cli.Apply)},
-		"discard": {"/discard ID", "throw a task's branch away", queueCmd(cli.Discard)},
-		"status":  {"/status", "worker, machine, cloud budget and queue", queueCmd(cli.Status)},
-		"spend":   {"/spend", "cloud spending", queueCmd(cli.Spend)},
+		"submit":      {"/submit [flags] TASK", "queue a task for this project (--local-only, --compare a,b, --kind chat...)", queueCmd(cli.Submit)},
+		"queue":       {"/queue [--all]", "show the work queue (ctrl-w in the full-screen view)", cmdQueue},
+		"task":        {"/task ID [--log]", "a queued task: attempts, result, branch", queueCmd(cli.Show)},
+		"cancel":      {"/cancel ID", "stop a queued or running task", queueCmd(cli.Cancel)},
+		"retry":       {"/retry ID [--stronger]", "queue a task again", queueCmd(cli.Retry)},
+		"answer":      {"/answer ID TEXT", "answer a task's question", queueCmd(cli.Answer)},
+		"mark":        {"/mark ID good|bad", "say whether a task's result was right (for calibration)", queueCmd(cli.Mark)},
+		"calibration": {"/calibration", "how well verdicts and confidence matched your decisions", queueCmd(cli.Calibration)},
+		"apply":       {"/apply ID", "apply a reviewed task's changes to the project", queueCmd(cli.Apply)},
+		"discard":     {"/discard ID", "throw a task's branch away", queueCmd(cli.Discard)},
+		"status":      {"/status", "worker, machine, cloud budget and queue", queueCmd(cli.Status)},
+		"spend":       {"/spend", "cloud spending", queueCmd(cli.Spend)},
 	}
 }
 

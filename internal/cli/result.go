@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -46,6 +47,9 @@ type Envelope struct {
 	Confidence float64         `json:"confidence,omitempty"`
 	Evidence   []string        `json:"evidence,omitempty"`
 	Result     string          `json:"result,omitempty"`
+	Artifacts  []string        `json:"artifacts,omitempty"` // result files
+	Decision   string          `json:"decision,omitempty"`  // good or bad, once someone decided
+	Inputs     []string        `json:"inputs,omitempty"`
 	Branch     string          `json:"branch,omitempty"`
 	Base       string          `json:"base,omitempty"`
 	DiffStat   string          `json:"diff_stat,omitempty"`
@@ -61,7 +65,7 @@ type Envelope struct {
 func envelope(t *queue.Task) Envelope {
 	e := Envelope{ID: t.ID, Title: t.Title, Kind: t.Kind, Project: t.Project, State: t.Status, Note: t.Note,
 		Verdict: t.Verdict, Confidence: t.Confidence, Evidence: t.Evidence, Result: t.Result,
-		Branch: t.Branch, Base: t.Base, Contract: t.Contract, Reviews: t.Reviews, Attempts: t.Attempts,
+		Artifacts: t.Artifacts, Decision: t.Decision, Inputs: t.Inputs, Branch: t.Branch, Base: t.Base, Contract: t.Contract, Reviews: t.Reviews, Attempts: t.Attempts,
 		Parts: t.Children, CostUSD: t.Cost(), Log: queue.TaskLog(t.ID), ExitCode: exitCode(t)}
 	if !t.Finished() && t.Status != queue.StatusNeedsInput {
 		e.Stage = t.CurrentStage()
@@ -253,6 +257,15 @@ func pipelineText(t *queue.Task) string {
 			b.WriteString("    ✓? " + s + "\n")
 		}
 	}
+	if t.Contract != nil && len(t.Contract.Fields) > 0 {
+		fmt.Fprintf(&b, "    per item: %v\n", t.Contract.Fields)
+	}
+	if len(t.Inputs) > 0 {
+		fmt.Fprintf(&b, "  inputs: %d file(s) from %s\n", len(queue.InputFiles(t.ID)), strings.Join(t.Inputs, ", "))
+	}
+	for _, a := range t.Artifacts {
+		b.WriteString("  result file: " + a + "\n")
+	}
 	if len(t.Settings) > 0 {
 		for role, opts := range t.Settings {
 			fmt.Fprintf(&b, "  %s settings: %v\n", role, opts)
@@ -278,4 +291,94 @@ func verdictColor(v string) string {
 		return ui.ColorRed
 	}
 	return ui.ColorYellow
+}
+
+const maxInputBytes = 2 << 30 // 2 GB of inputs per task
+
+// copyInputs copies the given files and folders into the task's inputs
+// folder (hidden files skipped), so the task works on a fixed snapshot.
+func copyInputs(t *queue.Task, paths []string) (int, error) {
+	dst := queue.InputsDir(t.ID)
+	var total int64
+	n := 0
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return n, err
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return n, err
+		}
+		base := filepath.Dir(abs)
+		if info.IsDir() {
+			base = abs
+			if len(paths) > 1 {
+				base = filepath.Dir(abs) // keep folder names apart
+			}
+		}
+		err = filepath.WalkDir(abs, func(src string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if strings.HasPrefix(d.Name(), ".") && src != abs {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() || !d.Type().IsRegular() {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if total += fi.Size(); total > maxInputBytes {
+				return fmt.Errorf("the inputs are over %d GB", maxInputBytes>>30)
+			}
+			rel, _ := filepath.Rel(base, src)
+			out := filepath.Join(dst, rel)
+			if err := os.MkdirAll(filepath.Dir(out), 0755); err != nil {
+				return err
+			}
+			data, err := os.ReadFile(src)
+			if err != nil {
+				return err
+			}
+			n++
+			return os.WriteFile(out, data, 0644)
+		})
+		if err != nil {
+			return n, err
+		}
+		t.Inputs = append(t.Inputs, abs)
+	}
+	if n == 0 {
+		return 0, errors.New("no input files found")
+	}
+	return n, nil
+}
+
+// parseSchema reads --schema: JSON ({"label": "kayak|canoe|none"}) or
+// name=spec pairs separated by commas (label=kayak|canoe|none,count=number).
+func parseSchema(s string) (map[string]string, error) {
+	out := map[string]string{}
+	if strings.HasPrefix(strings.TrimSpace(s), "{") {
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, fmt.Errorf("--schema: %v", err)
+		}
+	} else {
+		for _, part := range strings.Split(s, ",") {
+			name, spec, ok := strings.Cut(part, "=")
+			if !ok || strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("--schema needs JSON or name=spec pairs, got %q", part)
+			}
+			out[strings.TrimSpace(name)] = strings.TrimSpace(spec)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("--schema is empty")
+	}
+	return out, nil
 }

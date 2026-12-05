@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -372,15 +373,25 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	// as the model they check and preferably independent of it. A pin
 	// (--model) is for the execution.
 	stage := t.CurrentStage()
-	avoid := ""
+	var avoid []string // models whose work this stage checks or repeats
 	switch stage {
 	case queue.StageUnderstand:
 		minS = max(minS, t.UnderstandMin)
 	case queue.StageConfirm:
-		minS, avoid = max(1, strengthOf(cfg, t.Understood)), t.Understood
+		minS, avoid = max(1, strengthOf(cfg, t.Understood)), []string{t.Understood}
 	case queue.StageEvaluate:
-		minS, avoid = max(1, strengthOf(cfg, t.Executor)), t.Executor
+		minS = max(1, strengthOf(cfg, t.Executor))
+		avoid = append(append([]string{t.Executor}, t.Passes...), t.Judged...)
+	case queue.StageExecute:
+		if len(t.Passes) > 0 { // a second, independent pass
+			avoid = t.Passes
+		}
 	}
+	avoided := func(name string) bool { return slices.Contains(avoid, name) }
+	// Work on images needs a model that can see; vision-only models are kept
+	// for that work.
+	vision := t.NeedsVision() && (stage == queue.StageExecute || stage == queue.StageEvaluate)
+	fits := func(s config.ModelSpec) bool { return (!vision || s.Vision) && (vision || !s.VisionOnly) }
 
 	var locals, clouds []config.ModelSpec
 	health := loadHealth()
@@ -394,11 +405,14 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	}
 	pinned, pinOK := config.ModelSpec{}, false
 	if t.Model != "" && stage == queue.StageExecute {
-		if pinned, pinOK = cfg.Spec(t.Model); !pinOK {
-			pinned, pinOK = config.ModelSpec{Name: t.Model, Model: t.Model, Strength: minS, Ctx: 32768}, true
+		configured := true
+		if pinned, configured = cfg.Spec(t.Model); !configured {
+			// A model that isn't in the config: trust the person who pinned it.
+			pinned = config.ModelSpec{Name: t.Model, Model: t.Model, Strength: minS, Ctx: 32768, Vision: vision}
 		}
-		// A pin is ignored once the task needs a stronger model than it.
-		pinOK = pinned.Strength >= minS
+		// A pin is ignored once the task needs a stronger model than it, or
+		// one that can see images when it can't.
+		pinOK = pinned.Strength >= minS && (!vision || pinned.Vision)
 	}
 	if pinOK && usable(pinned) {
 		s := pinned
@@ -409,7 +423,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 		}
 	} else {
 		for _, s := range cfg.SortedModels() {
-			if s.Strength < minS || !usable(s) {
+			if s.Strength < minS || !fits(s) || !usable(s) {
 				continue
 			}
 			if s.Cloud() {
@@ -428,12 +442,15 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	}
 	sortByIndependence(locals, avoid, cfg)
 	sortByIndependence(clouds, avoid, cfg)
+	if vision && len(locals) == 0 && len(clouds) == 0 {
+		return nil, queue.StatusBlocked, fmt.Sprintf("needs a model that can see images (strength %d+); set \"vision\": true on one in %s", minS, config.Path())
+	}
 
 	// A role's preferred models come first whenever one can be used now.
 	if !pinOK {
 		for _, name := range cfg.RolePrefer(stage, t.Kind) {
 			p, ok := cfg.Spec(name)
-			if !ok || p.Strength < minS || p.Name == avoid || !usable(p) {
+			if !ok || p.Strength < minS || avoided(p.Name) || !fits(p) || !usable(p) {
 				continue
 			}
 			if p.Cloud() && cloudOK && budgetLeft && cloudFree || !p.Cloud() && !m.Busy && localFree {
@@ -445,7 +462,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	if len(locals) > 0 && !m.Busy && localFree {
 		// A checker that would be the very model it checks: an independent
 		// cloud model is worth its small cost, when allowed.
-		if avoid != "" && locals[0].Name == avoid && len(clouds) > 0 && clouds[0].Name != avoid && cloudOK && budgetLeft && cloudFree {
+		if avoided(locals[0].Name) && len(clouds) > 0 && !avoided(clouds[0].Name) && cloudOK && budgetLeft && cloudFree {
 			return &clouds[0], "", ""
 		}
 		return &locals[0], "", ""

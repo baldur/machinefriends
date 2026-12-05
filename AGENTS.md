@@ -18,18 +18,21 @@ Packages, lowest first (a package only imports the ones above it):
   (Converse, budget, spend ledger), Message, Stats, model info
 - internal/ui: the UI interface, ui.Say, line-mode output, colours
 - internal/tools: the agent's file and command tools (read/write/edit/list/
-  search/exec), the unattended command allowlist (no shell), git helpers
+  search/exec), the unattended command allowlist (no shell), sandbox.go
+  (sandbox-exec profile for task commands), git helpers
 - internal/agent: the agent loop used by queued tasks (system prompt, Run,
   tool-tag parser, native tool calls) and slot settings (/set)
 - internal/queue: tasks as files under flock, per-project .machinefriends.json
 - internal/worker: scheduler (busy rules, overflow, escalation, standing
   orders, a model per stage), run-task (one stage of one task), pipeline.go
   (understand, confirm, evaluate, diff warnings, verdict and confidence),
-  busy detection, model health
+  data.go (data tasks: inputs, images, per-item results, sampled evaluation,
+  two passes), busy detection, model health
 - internal/session: slots, @targets, chat sends, shared transcript, queueing
   agent-slot messages, guide mode (read-only tools, MachineFriends' docs),
   save/load
-- internal/cli: subcommands (submit, queue, show, worker, ...)
+- internal/cli: subcommands (submit, queue, show, wait, worker, ...), the JSON
+  result envelope and exit codes, input copying, mark and calibration
 - internal/repl: flags and startup, slash commands, the side-by-side TUI, the
   guide's reference text and /ask
 - internal/testkit: test helpers (fake Ollama, capture UI, temp MF_HOME, git repo)

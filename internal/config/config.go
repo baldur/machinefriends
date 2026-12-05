@@ -41,6 +41,10 @@ type ModelSpec struct {
 	Ctx      int            `json:"ctx"`      // context window to use
 	Options  map[string]any `json:"options,omitempty"`
 	Family   string         `json:"family,omitempty"` // model family; guessed from the name if empty
+	Vision   bool           `json:"vision,omitempty"` // can look at images
+	// VisionOnly keeps a vision model for work with images, so it isn't
+	// picked (and loaded) for plain text or code.
+	VisionOnly bool `json:"vision_only,omitempty"`
 }
 
 // ModelFamily is the family a model belongs to (qwen, mistral, openai,
@@ -132,8 +136,12 @@ type Config struct {
 	// execute, evaluate), optionally per task kind as "execute:chat".
 	Roles        map[string]RoleConfig `json:"roles"`
 	DefaultCloud string                `json:"default_cloud"` // "allow" or "never" for tasks that don't say
-	ExecAllow    []string              `json:"exec_allow"`    // extra command prefixes unattended tasks may run
-	Standing     []StandingOrder       `json:"standing"`      // recurring work the worker queues by itself
+	// Sandbox runs a task's commands (tests, builds) under macOS's
+	// sandbox-exec: writes only to the task's worktree and caches, no keys or
+	// credentials, no network beyond this machine unless the project allows.
+	Sandbox   bool            `json:"sandbox"`
+	ExecAllow []string        `json:"exec_allow"` // extra command prefixes unattended tasks may run
+	Standing  []StandingOrder `json:"standing"`   // recurring work the worker queues by itself
 }
 
 // StandingOrder is recurring work: the worker queues a new task from it
@@ -169,7 +177,10 @@ func Default() Config {
 	c.Models = []ModelSpec{
 		{Name: "local-coder", Model: "qwen3-coder:30b", Strength: 2, Ctx: 32768},
 		{Name: "local-big", Model: "qwen3-next:80b-a3b-instruct-q4_K_M", Strength: 3, Ctx: 32768},
+		{Name: "local-vision", Model: "qwen2.5vl:32b", Strength: 2, Ctx: 16384, Vision: true, VisionOnly: true},
 		{Name: "cloud-coder", Model: "bedrock:qwen.qwen3-coder-30b-a3b-v1:0", Strength: 2, Ctx: 32768},
+		{Name: "cloud-gemma", Model: "bedrock:google.gemma-3-12b-it", Strength: 2, Ctx: 32768, Vision: true, VisionOnly: true},
+		{Name: "cloud-ministral", Model: "bedrock:mistral.ministral-3-14b-instruct", Strength: 2, Ctx: 32768, Vision: true, VisionOnly: true},
 		{Name: "cloud-next", Model: "bedrock:qwen.qwen3-next-80b-a3b", Strength: 3, Ctx: 32768},
 		{Name: "cloud-devstral", Model: "bedrock:mistral.devstral-2-123b", Strength: 4, Ctx: 65536},
 		// Amazon's open-weights reasoning model (1.1T parameters, mixture of
@@ -186,13 +197,15 @@ func Default() Config {
 	c.Bedrock.MaxTokens = 4096
 	c.Bedrock.Prices = map[string]Price{
 		// From the AWS Price List API, eu-west-1, on-demand (2026-12-05).
-		"qwen.qwen3-coder-30b-a3b-v1:0": {0.18, 0.70, false},
-		"openai.gpt-oss-120b-1:0":       {0.18, 0.70, false},
-		"openai.gpt-oss-20b-1:0":        {0.08, 0.23, false},
-		"mistral.devstral-2-123b":       {0.48, 2.40, false},
-		"zai.glm-4.7-flash":             {0.08, 0.48, false},
-		"minimax.minimax-m2.5":          {0.36, 1.44, false},
-		"global.amazon.ergo-1.0":        {1.10, 3.30, false},
+		"qwen.qwen3-coder-30b-a3b-v1:0":    {0.18, 0.70, false},
+		"openai.gpt-oss-120b-1:0":          {0.18, 0.70, false},
+		"openai.gpt-oss-20b-1:0":           {0.08, 0.23, false},
+		"mistral.devstral-2-123b":          {0.48, 2.40, false},
+		"zai.glm-4.7-flash":                {0.08, 0.48, false},
+		"minimax.minimax-m2.5":             {0.36, 1.44, false},
+		"global.amazon.ergo-1.0":           {1.10, 3.30, false},
+		"google.gemma-3-12b-it":            {0.11, 0.34, false},
+		"mistral.ministral-3-14b-instruct": {0.23, 0.23, false},
 		// Not in the price list API yet: a conservative estimate.
 		"qwen.qwen3-next-80b-a3b": {0.50, 2.00, true},
 		// Anthropic models are sold through AWS Marketplace and missing from
@@ -227,6 +240,7 @@ func Default() Config {
 		"evaluate":     {Options: map[string]any{"temperature": 0.0}, Prefer: []string{"cloud-ergo"}}, // judge consistently, with Ergo when allowed
 	}
 	c.DefaultCloud = "allow"
+	c.Sandbox = true
 	return c
 }
 
