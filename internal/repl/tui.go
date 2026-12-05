@@ -160,9 +160,15 @@ func newTUIModel(s *session.Session) *tuiModel {
 	in.Prompt = "› "
 	in.PromptStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
 	in.Placeholder = "message the target slots, @name to pick slots, /help for commands"
+	if len(s.Slots) > 0 && s.Slots[0].Mode == "guide" {
+		in.Placeholder = "ask " + s.Slots[0].Name + " how MachineFriends works, or anything else · @name picks slots · /help"
+	}
 	in.Focus()
 	m := &tuiModel{sess: s, panes: map[string]*pane{}, console: &pane{}, input: in}
 	m.console.append(fmt.Sprintf("%sMachineFriends v%s%s\n\n%s", ui.ColorBold, version, ui.ColorReset, commandHelp()))
+	if len(s.Slots) > 0 && s.Slots[0].Mode == "guide" {
+		m.console.append(fmt.Sprintf("\n  %s knows how MachineFriends works: ask it anything (/mode %s chat for a plain model)\n", s.Slots[0].Name, s.Slots[0].Name))
+	}
 	m.snapshot()
 	return m
 }

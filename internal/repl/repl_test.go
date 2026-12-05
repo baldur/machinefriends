@@ -74,3 +74,22 @@ func TestAskAddsAGuideThatKnowsTheCommands(t *testing.T) {
 		t.Error("the answer should show in the guide's column")
 	}
 }
+
+func TestAskUsesAnExistingGuideSlot(t *testing.T) {
+	sess, f, _ := newTestSession(t)
+	t.Setenv("MF_HOME", t.TempDir())
+	sess.Slots[0].Mode = "guide"
+	sess.AddSlot("b", "model-b", sess.Slots[0], nil)
+	if sess.Slot("b").Mode != "chat" {
+		t.Error("added slots start in chat, so comparisons aren't coloured by the guide")
+	}
+	if _, err := dispatch(context.Background(), sess, "/ask what is this for?"); err != nil {
+		t.Fatal(err)
+	}
+	if sess.Slot("guide") != nil || len(sess.Slots) != 2 {
+		t.Errorf("the first slot is already a guide; /ask must not add another: %d slots", len(sess.Slots))
+	}
+	if len(f.RequestsFor("model-a")) != 1 || len(f.RequestsFor("model-b")) != 0 {
+		t.Error("/ask should go to the guide slot only")
+	}
+}

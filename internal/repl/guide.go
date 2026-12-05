@@ -46,12 +46,17 @@ func guideInfo(s *session.Session) string {
 	return b.String()
 }
 
-// ask sends a question to the guide slot, adding one (with the first slot's
-// model) if there is none.
+// ask sends a question to the first slot in guide mode, adding a guide slot
+// (with the first slot's model) if there is none.
 func ask(ctx context.Context, s *session.Session, question string) error {
 	if strings.TrimSpace(question) == "" {
 		errorf("usage: /ask QUESTION, e.g. /ask how do I compare two models?")
 		return nil
+	}
+	for _, a := range s.Slots {
+		if a.Mode == "guide" {
+			return s.Send(ctx, "@"+a.Name+" "+question)
+		}
 	}
 	if s.Slot(guideSlot) == nil {
 		a, err := s.AddSlot(guideSlot, s.Slots[0].Model, s.Slots[0], nil)

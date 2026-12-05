@@ -10,9 +10,10 @@ It has two halves:
   speed are always visible.
   - Send the same message to several models, or to one model with different
     parameters, and compare the replies.
-  - `/ask how do I …?` adds a **guide** slot that knows how MachineFriends
-    works (commands, your config, the queue) and can read your project's
-    files to answer.
+  - The first slot is a **guide**: it knows what MachineFriends is for and
+    how it works (commands, your config, the queue), and can read your
+    project's files to answer. Slots you add are plain chat;
+    `/mode main chat` makes the first one plain too.
   - The REPL never changes your files. A message to a slot in agent mode
     becomes a worklist task instead.
 - **The worklist.** Any project on the machine can queue a task. A background

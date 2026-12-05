@@ -40,7 +40,7 @@ func Main() {
 	}
 	model := "qwen3-next:80b-a3b-instruct-q4_K_M"
 	numCtx := 32768
-	mode := "chat"
+	mode := "guide" // the first slot knows what MachineFriends is and how it works
 	var verbose, resume, plain bool
 	var words []string
 
@@ -163,6 +163,9 @@ func runREPL(sess *session.Session) {
 		}
 		fmt.Printf("%s (%s, %s)", a.Name, a.Model, a.Mode)
 	}
+	if sess.Slots[0].Mode == "guide" {
+		fmt.Printf("  %s knows how MachineFriends works: ask it anything (/mode %s chat for a plain model)\n", sess.Slots[0].Name, sess.Slots[0].Name)
+	}
 	fmt.Println("\n  type a message, /help for commands, Ctrl-C cancels, Ctrl-D quits")
 	fmt.Println()
 
@@ -219,14 +222,15 @@ usage: machinefriends [flags] [message]
 
 Talk to one or more models side by side. Each slot is a model with its own
 settings and conversation; send a message to several slots to compare them.
-Slot modes: chat just talks; guide knows how MachineFriends works and can read
-your files (/ask QUESTION adds one); agent hands its message to the worklist
+Slot modes: guide (the first slot's default) knows how MachineFriends works
+and can read your files; chat just talks (new slots start in chat, so
+comparisons aren't coloured by the guide's instructions); agent hands its message to the worklist
 as a task, which works in its own git worktree and waits for your review
 (/task, /apply). The REPL itself never changes your files.
 
 flags:
   -m, --model name     model for the first slot (default: qwen3-next:80b-a3b-instruct-q4_K_M)
-      --mode m         first slot's mode: chat (default), guide or agent
+      --mode m         first slot's mode: guide (default), chat or agent
       --ctx n          context window in tokens (default: 32768)
       --plain          line-mode REPL instead of the full-screen interface
       --resume         restore the last session's slots and conversations
@@ -247,7 +251,8 @@ examples:
     /fork main hot temp=1.2
     @main @hot write a haiku about goroutines
   machinefriends "what does a context window of 32k mean in practice?"
-  machinefriends --mode guide "how do standing orders work?"
+  machinefriends "how do standing orders work?"
+  machinefriends --mode chat "a plain question, no MachineFriends context"
   machinefriends submit "add a --verbose flag to main.go"
   machinefriends --resume
 `)
