@@ -1,0 +1,259 @@
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Bedrock support: a slot or queued task whose model is "bedrock:<model id>"
+// talks to Amazon Bedrock's Converse API with the default AWS credentials.
+// Every call is checked against a daily budget before it is made and
+// recorded in a spend ledger after.
+
+const BedrockPrefix = "bedrock:"
+
+func IsBedrock(model string) bool { return strings.HasPrefix(model, BedrockPrefix) }
+
+// Global configuration and state live in ~/.machinefriends (override with
+// MF_HOME): config.json, the work queue, task folders, the spend ledger.
+// Per-project state stays in the project's .mf/ folder.
+
+func Home() string {
+	if h := os.Getenv("MF_HOME"); h != "" {
+		if abs, err := filepath.Abs(h); err == nil {
+			return abs // task processes change directory; a relative path would move
+		}
+		return h
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".machinefriends")
+}
+
+// ModelSpec is one model the scheduler may use for queued work.
+type ModelSpec struct {
+	Name     string         `json:"name"`     // short name, e.g. "local-coder"
+	Model    string         `json:"model"`    // Ollama name, or "bedrock:<model id>"
+	Strength int            `json:"strength"` // capability rank, 1 (small) .. 5 (strongest)
+	Ctx      int            `json:"ctx"`      // context window to use
+	Options  map[string]any `json:"options,omitempty"`
+}
+
+func (m ModelSpec) Cloud() bool { return IsBedrock(m.Model) }
+
+// Price is USD per million tokens.
+type Price struct {
+	InputPerM  float64 `json:"input_per_m"`
+	OutputPerM float64 `json:"output_per_m"`
+	Estimate   bool    `json:"estimate,omitempty"` // not from the AWS price list; check it
+}
+
+type BusyConfig struct {
+	PauseOnHeavyApps      bool     `json:"pause_on_heavy_apps"`
+	HeavyApps             []string `json:"heavy_apps"`
+	PauseWhenActive       bool     `json:"pause_when_active"`
+	ActiveMinutes         float64  `json:"active_minutes"` // input within this many minutes = active
+	PauseOnBattery        bool     `json:"pause_on_battery"`
+	PauseOnMemoryPressure bool     `json:"pause_on_memory_pressure"`
+}
+
+type Config struct {
+	Models  []ModelSpec `json:"models"`
+	Bedrock struct {
+		Region         string           `json:"region"`
+		DailyBudgetUSD float64          `json:"daily_budget_usd"`
+		MaxTokens      int              `json:"max_tokens"` // reply cap when a slot sets none
+		Prices         map[string]Price `json:"prices"`
+	} `json:"bedrock"`
+	Busy     BusyConfig `json:"busy"`
+	Overflow struct {
+		QueueDepth     int     `json:"queue_depth"`      // queued tasks before overflowing to the cloud
+		MaxWaitMinutes float64 `json:"max_wait_minutes"` // or a task waited this long
+	} `json:"overflow"`
+	Worker struct {
+		PollSeconds   int `json:"poll_seconds"`
+		LocalParallel int `json:"local_parallel"`
+		CloudParallel int `json:"cloud_parallel"`
+		MaxTurns      int `json:"max_turns"`
+		TaskMinutes   int `json:"task_minutes"` // hard time limit per attempt
+		MaxAttempts   int `json:"max_attempts"`
+	} `json:"worker"`
+	DefaultCloud string          `json:"default_cloud"` // "allow" or "never" for tasks that don't say
+	ExecAllow    []string        `json:"exec_allow"`    // extra command prefixes unattended tasks may run
+	Standing     []StandingOrder `json:"standing"`      // recurring work the worker queues by itself
+}
+
+// StandingOrder is recurring work: the worker queues a new task from it
+// whenever the previous one has finished and the interval has passed (and,
+// like any task, runs it only when the machine allows). Nightshift is one:
+//
+//	{"name": "nightshift", "project": "~/Documents/Code/paddlesnitch.com",
+//	 "command": ["bash", "-c", "NIGHT_RUN_MINUTES=50 bash <(git -C ~/Documents/Code/paddlesnitch.com show origin/main:scripts/night-shift/run.sh) --once"],
+//	 "interval_minutes": 10, "priority": -10, "enabled": true}
+type StandingOrder struct {
+	Name            string   `json:"name"`
+	Project         string   `json:"project"`
+	Kind            string   `json:"kind,omitempty"` // command (default), agent or chat
+	Command         []string `json:"command,omitempty"`
+	Prompt          string   `json:"prompt,omitempty"`
+	Cloud           string   `json:"cloud,omitempty"` // commands always run locally
+	IntervalMinutes float64  `json:"interval_minutes"`
+	Priority        int      `json:"priority"` // negative = after everything else
+	Enabled         bool     `json:"enabled"`
+}
+
+// ExpandHome turns a leading ~ into the home folder.
+func ExpandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, strings.TrimPrefix(p, "~"))
+	}
+	return p
+}
+
+func Default() Config {
+	var c Config
+	c.Models = []ModelSpec{
+		{Name: "local-coder", Model: "qwen3-coder:30b", Strength: 2, Ctx: 32768},
+		{Name: "local-big", Model: "qwen3-next:80b-a3b-instruct-q4_K_M", Strength: 3, Ctx: 32768},
+		{Name: "cloud-coder", Model: "bedrock:qwen.qwen3-coder-30b-a3b-v1:0", Strength: 2, Ctx: 32768},
+		{Name: "cloud-next", Model: "bedrock:qwen.qwen3-next-80b-a3b", Strength: 3, Ctx: 32768},
+		{Name: "cloud-devstral", Model: "bedrock:mistral.devstral-2-123b", Strength: 4, Ctx: 65536},
+		// Claude models are left out: on Bedrock they need Anthropic's use-case
+		// form approved first. Their prices stay below for anyone who adds them.
+	}
+	c.Bedrock.Region = "eu-west-1"
+	c.Bedrock.DailyBudgetUSD = 2.00
+	c.Bedrock.MaxTokens = 4096
+	c.Bedrock.Prices = map[string]Price{
+		// From the AWS Price List API, eu-west-1, on-demand (2026-12-05).
+		"qwen.qwen3-coder-30b-a3b-v1:0": {0.18, 0.70, false},
+		"openai.gpt-oss-120b-1:0":       {0.18, 0.70, false},
+		"openai.gpt-oss-20b-1:0":        {0.08, 0.23, false},
+		"mistral.devstral-2-123b":       {0.48, 2.40, false},
+		"zai.glm-4.7-flash":             {0.08, 0.48, false},
+		"minimax.minimax-m2.5":          {0.36, 1.44, false},
+		// Not in the price list API yet: a conservative estimate.
+		"qwen.qwen3-next-80b-a3b": {0.50, 2.00, true},
+		// Anthropic models are sold through AWS Marketplace and missing from
+		// the price list API: conservative estimates, check your bill.
+		"eu.anthropic.claude-haiku-4-5-20251001-v1:0": {1.10, 5.50, true},
+		"eu.anthropic.claude-sonnet-4-6":              {3.30, 16.50, true},
+	}
+	c.Busy = BusyConfig{
+		PauseOnHeavyApps: true,
+		HeavyApps: []string{"Final Cut Pro", "DaVinci Resolve", "Adobe Premiere Pro", "Adobe After Effects",
+			"Logic Pro", "Blender", "Motion", "Compressor", "Cinema 4D", "Unreal Editor"},
+		PauseWhenActive:       true,
+		ActiveMinutes:         5,
+		PauseOnBattery:        true,
+		PauseOnMemoryPressure: true,
+	}
+	c.Overflow.QueueDepth = 3
+	c.Overflow.MaxWaitMinutes = 30
+	c.Worker.PollSeconds = 10
+	c.Worker.LocalParallel = 1
+	c.Worker.CloudParallel = 2
+	c.Worker.MaxTurns = 30
+	c.Worker.TaskMinutes = 60
+	c.Worker.MaxAttempts = 4
+	c.DefaultCloud = "allow"
+	return c
+}
+
+func Path() string { return filepath.Join(Home(), "config.json") }
+
+// Load reads config.json, writing the defaults on first use. Fields
+// missing from the file keep their defaults.
+func Load() (Config, error) {
+	c := Default()
+	data, err := os.ReadFile(Path())
+	if os.IsNotExist(err) {
+		return c, Save(c)
+	}
+	if err != nil {
+		return c, err
+	}
+	if err := json.Unmarshal(data, &c); err != nil {
+		return Default(), fmt.Errorf("%s: %w", Path(), err)
+	}
+	return c, nil
+}
+
+func Save(c Config) error {
+	if err := os.MkdirAll(Home(), 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(Path(), data)
+}
+
+func (c Config) Spec(name string) (ModelSpec, bool) {
+	for _, m := range c.Models {
+		if strings.EqualFold(m.Name, name) || m.Model == name {
+			return m, true
+		}
+	}
+	return ModelSpec{}, false
+}
+
+func (c Config) MaxStrength() int {
+	n := 0
+	for _, m := range c.Models {
+		n = max(n, m.Strength)
+	}
+	return n
+}
+
+// Price returns the price of a Bedrock model; unknown models are priced
+// like the most expensive known one so the budget stays safe.
+func (c Config) Price(modelID string) Price {
+	if p, ok := c.Bedrock.Prices[modelID]; ok {
+		return p
+	}
+	worst := Price{3.30, 16.50, true}
+	for _, p := range c.Bedrock.Prices {
+		if p.OutputPerM > worst.OutputPerM {
+			worst = p
+		}
+	}
+	worst.Estimate = true
+	return worst
+}
+
+// SortedModels returns the pool cheapest-first within each strength.
+func (c Config) SortedModels() []ModelSpec {
+	out := append([]ModelSpec(nil), c.Models...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Strength < out[j].Strength })
+	return out
+}
+
+// WriteFileAtomic writes via a temporary file and rename, so readers never
+// see half a file.
+func WriteFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// Cost is the price of a call with in input and out output tokens.
+func (p Price) Cost(in, out int) float64 {
+	return float64(in)*p.InputPerM/1e6 + float64(out)*p.OutputPerM/1e6
+}

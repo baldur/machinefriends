@@ -1,0 +1,315 @@
+package queue
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/tools"
+)
+
+// The work queue: one JSON file per task in ~/.machinefriends/queue. The
+// worker, task processes, the TUI and the CLI all read and change it, so
+// every change happens under an exclusive lock (flock) and files are
+// replaced atomically.
+
+// Task statuses.
+const (
+	StatusQueued     = "queued"      // waiting to be scheduled (Note says why)
+	StatusRunning    = "running"     // a task process is working on it
+	StatusReview     = "review"      // finished with changes on a branch: a person decides
+	StatusDone       = "done"        // finished (answer, or nothing to change)
+	StatusFailed     = "failed"      // gave up; see attempts
+	StatusCancelled  = "cancelled"   // stopped by a person
+	StatusNeedsInput = "needs-input" // the model asked a question (Note)
+	StatusSplit      = "split"       // broken into child tasks; done when they are
+	StatusBlocked    = "blocked"     // no allowed model is strong enough
+)
+
+// Task kinds.
+const (
+	KindAgent   = "agent"   // coding work in a git worktree of the project
+	KindChat    = "chat"    // a question; the answer is the result
+	KindCommand = "command" // run a command (e.g. a nightshift job) when the machine is free
+)
+
+type Attempt struct {
+	Model   string    `json:"model"`
+	Started time.Time `json:"started"`
+	Ended   time.Time `json:"ended,omitempty"`
+	Outcome string    `json:"outcome,omitempty"` // done, review, escalate, split, clarify, paused, stuck, failed, crashed, cancelled, budget
+	Summary string    `json:"summary,omitempty"`
+	InTok   int       `json:"in_tokens,omitempty"`
+	OutTok  int       `json:"out_tokens,omitempty"`
+	Cost    float64   `json:"cost,omitempty"`
+}
+
+type Progress struct {
+	Turn    int       `json:"turn"`
+	Action  string    `json:"action"`
+	Tokens  int       `json:"tokens"`
+	Updated time.Time `json:"updated"`
+}
+
+type Task struct {
+	ID          string    `json:"id"`
+	Title       string    `json:"title"`
+	Prompt      string    `json:"prompt"`
+	Project     string    `json:"project"` // absolute path
+	Kind        string    `json:"kind"`
+	Command     []string  `json:"command,omitempty"`
+	Priority    int       `json:"priority"`
+	Cloud       string    `json:"cloud,omitempty"` // "allow", "never", "" = project/global default
+	Model       string    `json:"model,omitempty"` // pin to a model (spec name or model id)
+	MinStrength int       `json:"min_strength,omitempty"`
+	Assessed    bool      `json:"assessed,omitempty"`
+	Status      string    `json:"status"`
+	Note        string    `json:"note,omitempty"`
+	Control     string    `json:"control,omitempty"` // "pause" or "cancel", read by the task process
+	Parent      string    `json:"parent,omitempty"`
+	Children    []string  `json:"children,omitempty"`
+	Group       string    `json:"group,omitempty"` // same prompt sent to several models
+	After       string    `json:"after,omitempty"` // a task that must finish first; its branch is this task's base
+	Created     time.Time `json:"created"`
+	Updated     time.Time `json:"updated"`
+	PID         int       `json:"pid,omitempty"`
+	Attempts    []Attempt `json:"attempts,omitempty"`
+	Progress    Progress  `json:"progress"`
+	Result      string    `json:"result,omitempty"`
+	Branch      string    `json:"branch,omitempty"`
+	Base        string    `json:"base,omitempty"`        // commit the branch started from
+	CloudAfter  time.Time `json:"cloud_after,omitempty"` // no cloud models before this (budget reached)
+}
+
+func (t *Task) LastAttempt() *Attempt {
+	if len(t.Attempts) == 0 {
+		return nil
+	}
+	return &t.Attempts[len(t.Attempts)-1]
+}
+
+func (t *Task) Cost() float64 {
+	c := 0.0
+	for _, a := range t.Attempts {
+		c += a.Cost
+	}
+	return c
+}
+
+// Finished reports whether the task needs no more scheduling.
+func (t *Task) Finished() bool {
+	switch t.Status {
+	case StatusReview, StatusDone, StatusFailed, StatusCancelled:
+		return true
+	}
+	return false
+}
+
+func queueDir() string             { return filepath.Join(config.Home(), "queue") }
+func TaskDir(id string) string     { return filepath.Join(config.Home(), "tasks", id) }
+func taskFile(id string) string    { return filepath.Join(queueDir(), id+".json") }
+func TaskLog(id string) string     { return filepath.Join(TaskDir(id), "log.txt") }
+func WorktreeDir(id string) string { return filepath.Join(TaskDir(id), "worktree") }
+
+func NewTaskID() string {
+	b := make([]byte, 2)
+	rand.Read(b)
+	return time.Now().Format("0102-150405") + "-" + hex.EncodeToString(b)
+}
+
+// WithLock runs fn while holding the queue's exclusive lock.
+func WithLock(fn func() error) error {
+	if err := os.MkdirAll(queueDir(), 0755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(queueDir(), ".lock"), os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
+}
+
+func Read(id string) (*Task, error) {
+	data, err := os.ReadFile(taskFile(id))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("no task %q", id)
+		}
+		return nil, err
+	}
+	var t Task
+	if err := json.Unmarshal(data, &t); err != nil {
+		return nil, fmt.Errorf("task %s: %w", id, err)
+	}
+	return &t, nil
+}
+
+func writeTask(t *Task) error {
+	t.Updated = time.Now()
+	data, err := json.MarshalIndent(t, "", "  ")
+	if err != nil {
+		return err
+	}
+	return config.WriteFileAtomic(taskFile(t.ID), data)
+}
+
+// Add stores a new task.
+func Add(t *Task) error {
+	if t.ID == "" {
+		t.ID = NewTaskID()
+	}
+	if t.Kind == "" {
+		t.Kind = KindAgent
+	}
+	if t.Status == "" {
+		t.Status = StatusQueued
+	}
+	if t.Title == "" {
+		t.Title = TitleFrom(t.Prompt)
+	}
+	t.Created = time.Now()
+	return WithLock(func() error { return writeTask(t) })
+}
+
+// Update changes a task under the lock: fn gets the current version.
+func Update(id string, fn func(t *Task) error) (*Task, error) {
+	var out *Task
+	err := WithLock(func() error {
+		t, err := Read(id)
+		if err != nil {
+			return err
+		}
+		if err := fn(t); err != nil {
+			return err
+		}
+		out = t
+		return writeTask(t)
+	})
+	return out, err
+}
+
+// Find accepts a full ID or a unique suffix/prefix (IDs are long).
+func Find(ref string) (*Task, error) {
+	if t, err := Read(ref); err == nil {
+		return t, nil
+	}
+	tasks, err := ListTasks()
+	if err != nil {
+		return nil, err
+	}
+	var match []*Task
+	for _, t := range tasks {
+		if strings.HasSuffix(t.ID, ref) || strings.HasPrefix(t.ID, ref) {
+			match = append(match, t)
+		}
+	}
+	switch len(match) {
+	case 0:
+		return nil, fmt.Errorf("no task %q", ref)
+	case 1:
+		return match[0], nil
+	}
+	return nil, fmt.Errorf("%q matches %d tasks; use more of the ID", ref, len(match))
+}
+
+// ListTasks returns all tasks, newest first.
+func ListTasks() ([]*Task, error) {
+	entries, err := os.ReadDir(queueDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []*Task
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		t, err := Read(strings.TrimSuffix(name, ".json"))
+		if err == nil {
+			out = append(out, t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
+	return out, nil
+}
+
+func TitleFrom(prompt string) string {
+	s := strings.Join(strings.Fields(prompt), " ")
+	if r := []rune(s); len(r) > 60 {
+		s = string(r[:57]) + "..."
+	}
+	return s
+}
+
+// --- project settings ---
+
+// ProjectConfig is an optional .machinefriends.json in a project's root.
+type ProjectConfig struct {
+	Cloud string   `json:"cloud,omitempty"` // "never" keeps the project's tasks on this machine
+	Exec  []string `json:"exec,omitempty"`  // command prefixes tasks may run, e.g. "pnpm test"
+	Model string   `json:"model,omitempty"` // default model spec for this project
+	Test  string   `json:"test,omitempty"`  // checks a task must pass before it may finish
+}
+
+// TestCommand is what an unattended task must pass before <done> counts:
+// the project's "test" setting, or go test for Go modules.
+func (pc ProjectConfig) TestCommand(dir string) string {
+	if pc.Test != "" {
+		return pc.Test
+	}
+	if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+		return "go test ./..."
+	}
+	return ""
+}
+
+func LoadProjectConfig(dir string) ProjectConfig {
+	var pc ProjectConfig
+	if data, err := os.ReadFile(filepath.Join(dir, ".machinefriends.json")); err == nil {
+		json.Unmarshal(data, &pc)
+	}
+	return pc
+}
+
+// CloudAllowed decides whether a task may run on a cloud model: the task's
+// own setting wins, then the project's, then the global default.
+func CloudAllowed(t *Task, cfg config.Config) bool {
+	if t.Kind == KindCommand {
+		return false
+	}
+	for _, v := range []string{t.Cloud, LoadProjectConfig(t.Project).Cloud, cfg.DefaultCloud} {
+		switch v {
+		case "never", "local", "local-only":
+			return false
+		case "allow", "ok", "cloud":
+			return true
+		}
+	}
+	return true
+}
+
+// GitRoot returns the top of the git repository containing dir.
+func GitRoot(dir string) (string, error) {
+	out, err := tools.RunGit(dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", errors.New("not inside a git repository")
+	}
+	return strings.TrimSpace(out), nil
+}

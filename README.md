@@ -1,0 +1,61 @@
+# MachineFriends
+
+A terminal workbench for local models ([Ollama](https://ollama.com)), with
+Amazon Bedrock for when local isn't enough. It was bootstrapped by local models
+writing their own tool, as an experiment in how far they can be pushed.
+
+It has two halves:
+
+- **The REPL.** Talk to one or more models side by side. Each slot is a model
+  with its own settings, conversation and mode. Its settings, context use and
+  speed are always visible.
+  - Send the same message to several models, or to one model with different
+    parameters, and compare the replies.
+  - A slot in agent mode reads, edits and runs code in the current directory.
+- **The worklist.** Any project on the machine can queue a task. A background
+  worker decides when and where each task runs:
+  - **Local** when the Mac is free. It pauses when you're using the Mac, a
+    video editor is open, it's on battery or memory is short.
+  - **Cloud** when the queue backs up.
+  - **On a stronger model** when a task turns out too hard. Models are asked
+    to split, escalate or ask a question rather than overreach, and a task only
+    counts as done when the project's checks pass.
+
+  Results wait on a branch for your review; nothing is merged for you.
+
+## Install
+
+Requires Go 1.26+, git and Ollama. Bedrock is optional and uses your AWS
+credentials.
+
+```sh
+go install github.com/baldur/machinefriends@latest
+# or, from a checkout:
+go build -o ~/.local/bin/machinefriends .
+```
+
+## Use
+
+```sh
+machinefriends                       # the REPL, in a project directory
+#   /add b qwen3-coder:30b temp=0.2  add a slot
+#   @all explain this function       send to every slot
+#   /help                            all commands
+
+machinefriends worker                # run the scheduler (or use a LaunchAgent)
+machinefriends submit "Add a --dry-run flag with a test"
+machinefriends queue                 # or ctrl-w in the REPL
+machinefriends apply <id>            # take a finished task's change
+```
+
+## Docs
+
+- [docs/worklist.md](docs/worklist.md): the queue, scheduling rules, models and
+  budget, privacy and safety, per-project settings.
+- [docs/nightshift.md](docs/nightshift.md): an example of an existing overnight
+  agent setup scheduled through the worklist.
+- [AGENTS.md](AGENTS.md): code layout (packages under `internal/`) and rules
+  for models working on this repository.
+
+Unattended tasks run in git worktrees with a command allowlist. That is **not a
+sandbox**: see the safety section of the worklist docs.

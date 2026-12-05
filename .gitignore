@@ -1,0 +1,16 @@
+# build output
+/machinefriends
+/agent
+/main
+
+# local state (history, session, undo backups)
+/.mf/
+/.agent/
+
+# old-style backup files
+*.bak
+
+# local shell history
+.*_history
+.bashrc
+.zshrc

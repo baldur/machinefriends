@@ -1,0 +1,402 @@
+package worker
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/llm"
+	"github.com/baldur/machinefriends/internal/queue"
+	"github.com/baldur/machinefriends/internal/testkit"
+	"github.com/baldur/machinefriends/internal/tools"
+)
+
+func TestChooseModel(t *testing.T) {
+	cfg := testkit.Home(t)
+	cfg.Models = []config.ModelSpec{testkit.Spec("small", 2, false), testkit.Spec("big", 3, false), testkit.Spec("cloud-small", 2, true), testkit.Spec("cloud-strong", 5, true)}
+	cfg.Bedrock.Prices = map[string]config.Price{"cloud-small": {InputPerM: 0.1, OutputPerM: 0.5}, "cloud-strong": {InputPerM: 3, OutputPerM: 15}}
+	free := MachineState{}
+	busy := MachineState{Busy: true, Reasons: []string{"running Final Cut Pro"}}
+	task := &queue.Task{Kind: queue.KindAgent, Created: time.Now()}
+
+	pick := func(t *queue.Task, m MachineState, depth int, localFree bool, spent float64) (string, string, string) {
+		s, status, note := chooseModel(t, cfg, m, depth, localFree, true, spent)
+		if s == nil {
+			return "", status, note
+		}
+		return s.Name, status, note
+	}
+
+	if name, _, _ := pick(task, free, 1, true, 0); name != "small" {
+		t.Errorf("free machine should use the smallest local model, got %q", name)
+	}
+	if name, status, note := pick(task, busy, 1, true, 0); name != "" || status != queue.StatusQueued || !strings.Contains(note, "Final Cut Pro") {
+		t.Errorf("busy machine with a short queue should wait: %q %q %q", name, status, note)
+	}
+	if name, _, _ := pick(task, busy, cfg.Overflow.QueueDepth, true, 0); name != "cloud-small" {
+		t.Errorf("busy machine with a deep queue should overflow to the cheapest cloud model, got %q", name)
+	}
+	old := &queue.Task{Kind: queue.KindAgent, Created: time.Now().Add(-2 * time.Hour)}
+	if name, _, _ := pick(old, busy, 1, true, 0); name != "cloud-small" {
+		t.Errorf("a task that waited too long should overflow, got %q", name)
+	}
+	if name, _, _ := pick(task, free, 1, false, 0); name != "" {
+		t.Errorf("no free local slot and a short queue should wait, got %q", name)
+	}
+	strong := &queue.Task{Kind: queue.KindAgent, MinStrength: 4, Created: time.Now()}
+	if name, _, _ := pick(strong, free, 1, true, 0); name != "cloud-strong" {
+		t.Errorf("a task needing strength 4 should go to the strong cloud model, got %q", name)
+	}
+	if name, _, _ := pick(strong, free, 1, true, 99); name != "" {
+		t.Errorf("no cloud once the budget is spent, got %q", name)
+	}
+	private := &queue.Task{Kind: queue.KindAgent, MinStrength: 4, Cloud: "never", Created: time.Now()}
+	if _, status, note := pick(private, free, 1, true, 0); status != queue.StatusBlocked || !strings.Contains(note, "local-only") {
+		t.Errorf("local-only task needing a cloud model should be blocked: %q %q", status, note)
+	}
+	if name, _, _ := pick(&queue.Task{Kind: queue.KindAgent, Cloud: "never", Created: time.Now()}, busy, 10, true, 0); name != "" {
+		t.Errorf("local-only tasks never overflow, got %q", name)
+	}
+	impossible := &queue.Task{Kind: queue.KindAgent, MinStrength: 6, Created: time.Now()}
+	if _, status, _ := pick(impossible, free, 1, true, 0); status != queue.StatusBlocked {
+		t.Errorf("nothing is strength 6: want blocked, got %q", status)
+	}
+	pinned := &queue.Task{Kind: queue.KindAgent, Model: "big", Created: time.Now()}
+	if name, _, _ := pick(pinned, free, 1, true, 0); name != "big" {
+		t.Errorf("a pinned model should be used, got %q", name)
+	}
+	cmd := &queue.Task{Kind: queue.KindCommand, Created: time.Now()}
+	if name, _, _ := pick(cmd, busy, 10, true, 0); name != "" {
+		t.Errorf("command tasks only run when the machine is free, got %q", name)
+	}
+	if name, _, _ := pick(cmd, free, 1, true, 0); name != "command" {
+		t.Errorf("command task on a free machine should run, got %q", name)
+	}
+}
+
+func TestApplyOutcome(t *testing.T) {
+	cfg := testkit.Home(t)
+	small := testkit.Spec("small", 2, false)
+	task := &queue.Task{Status: queue.StatusRunning, Attempts: []queue.Attempt{{}}}
+	applyOutcome(task, "escalate", "too hard", small, cfg)
+	if task.Status != queue.StatusQueued || task.MinStrength != 3 || !strings.Contains(task.Note, "too hard") {
+		t.Errorf("escalate: %+v", task)
+	}
+	top := testkit.Spec("top", cfg.MaxStrength(), true)
+	applyOutcome(task, "stuck", "looped", top, cfg)
+	if task.Status != queue.StatusBlocked {
+		t.Errorf("escalating past the strongest model should block, got %s", task.Status)
+	}
+	task = &queue.Task{}
+	for i := 0; i < cfg.Worker.MaxAttempts; i++ {
+		task.Attempts = append(task.Attempts, queue.Attempt{Outcome: "failed"})
+	}
+	applyOutcome(task, "failed", "boom", small, cfg)
+	if task.Status != queue.StatusFailed {
+		t.Errorf("too many attempts should fail, got %s", task.Status)
+	}
+	task = &queue.Task{Attempts: []queue.Attempt{{}}}
+	applyOutcome(task, "failed", "boom", small, cfg)
+	if task.Status != queue.StatusQueued {
+		t.Errorf("a first failure should retry, got %s", task.Status)
+	}
+	applyOutcome(task, "paused", "busy", small, cfg)
+	if task.Status != queue.StatusQueued || !strings.HasPrefix(task.Note, "paused") {
+		t.Errorf("paused: %+v", task)
+	}
+}
+
+func TestParseAssessment(t *testing.T) {
+	d := parseAssessment("Sure! ```json\n{\"decision\": \"split\", \"confidence\": 0.8, \"reason\": \"big\", \"subtasks\": [\"a\", \"b\"]}\n```")
+	if d.Decision != "split" || len(d.Subtasks) != 2 {
+		t.Errorf("got %+v", d)
+	}
+	if d := parseAssessment(`{"decision":"accept","confidence":0.2,"reason":"unsure"}`); d.Decision != "escalate" {
+		t.Errorf("a low-confidence accept should escalate, got %+v", d)
+	}
+	if d := parseAssessment("I think I can do it"); d.Decision != "accept" {
+		t.Errorf("unreadable answers fall back to accept, got %+v", d)
+	}
+	if d := parseAssessment(`<think>{"decision":"escalate"}</think>{"decision":"clarify","question":"which db?"}`); d.Decision != "clarify" || d.Question != "which db?" {
+		t.Errorf("thinking must be ignored, got %+v", d)
+	}
+}
+
+func TestUnattendedCommandsRunWithoutAShell(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	runQueued(t, &queue.Task{Prompt: "list", Project: repo, Assessed: true}, "fakemodel",
+		llm.Message{Role: "assistant", Content: "<exec>\nls *.go\n</exec>"},
+		llm.Message{Role: "assistant", Content: "<done>\nlisted\n</done>"},
+	)
+	log, _ := os.ReadFile(queue.TaskLog(mustOnlyTask(t).ID))
+	if !strings.Contains(string(log), "*.go: No such file") {
+		t.Errorf("globs must not be expanded (no shell):\n%s", log)
+	}
+}
+
+func mustOnlyTask(t *testing.T) *queue.Task {
+	t.Helper()
+	tasks, _ := queue.ListTasks()
+	if len(tasks) != 1 {
+		t.Fatalf("want one task, have %d", len(tasks))
+	}
+	return tasks[0]
+}
+
+func TestSampleMachine(t *testing.T) {
+	prev := sysOutput
+	defer func() { sysOutput = prev }()
+	outputs := map[string]string{
+		"ps":     "/sbin/launchd\n/Applications/Final Cut Pro.app/Contents/MacOS/Final Cut Pro\n/usr/bin/zsh\n",
+		"ioreg":  `    | |   "HIDIdleTime" = 20000000000` + "\n",
+		"pmset":  "Now drawing from 'Battery Power'\n",
+		"sysctl": "4\n",
+	}
+	sysOutput = func(name string, args ...string) (string, error) { return outputs[name], nil }
+	cfg := config.Default().Busy
+
+	st := SampleMachine(cfg)
+	if !st.Busy || len(st.HeavyApps) != 1 || st.HeavyApps[0] != "Final Cut Pro" || !st.OnBattery || st.MemoryPressure != 4 {
+		t.Errorf("state = %+v", st)
+	}
+	if st.IdleSeconds != 20 || st.FreeMemory {
+		t.Errorf("idle=%v freeMemory=%v", st.IdleSeconds, st.FreeMemory)
+	}
+	if len(st.Reasons) != 4 {
+		t.Errorf("reasons = %v", st.Reasons)
+	}
+
+	outputs = map[string]string{"ps": "/usr/bin/zsh\n", "ioreg": `"HIDIdleTime" = 900000000000`, "pmset": "Now drawing from 'AC Power'", "sysctl": "1"}
+	if st := SampleMachine(cfg); st.Busy {
+		t.Errorf("an idle, plugged-in machine is free: %+v", st)
+	}
+	cfg.PauseWhenActive = false
+	outputs["ioreg"] = `"HIDIdleTime" = 1000000000`
+	if st := SampleMachine(cfg); st.Busy {
+		t.Error("activity doesn't count when pause_when_active is off")
+	}
+}
+
+// runQueued adds a task and runs one attempt in-process with a fake Ollama.
+func runQueued(t *testing.T, task *queue.Task, model string, replies ...llm.Message) (*queue.Task, *testkit.FakeOllama) {
+	t.Helper()
+	cfg := testkit.Home(t)
+	cfg.Models = []config.ModelSpec{{Name: "fake", Model: model, Strength: 2, Ctx: 8000}, {Name: "fake-big", Model: model + "-big", Strength: 4, Ctx: 8000}}
+	config.Save(cfg)
+	f := testkit.StartFake(t, model, replies...)
+	testkit.UseCapture(t)
+	wd, _ := os.Getwd()
+	t.Cleanup(func() { os.Chdir(wd) })
+	if err := queue.Add(task); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunTask(task.ID, "fake"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := queue.Read(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got, f
+}
+
+func TestRunTaskSplitsIntoAChain(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	got, _ := runQueued(t, &queue.Task{Prompt: "build everything", Project: repo}, "fakemodel",
+		llm.Message{Role: "assistant", Content: `{"decision":"split","confidence":0.7,"reason":"big","subtasks":["part one","part two","part three"]}`},
+	)
+	if got.Status != queue.StatusSplit || len(got.Children) != 3 {
+		t.Fatalf("task = %+v", got)
+	}
+	second, _ := queue.Read(got.Children[1])
+	if second.After != got.Children[0] || second.Parent != got.ID || !strings.Contains(second.Title, "(2/3)") {
+		t.Errorf("parts must form a chain: %+v", second)
+	}
+}
+
+func TestRunTaskEscalatesWhenTheModelSaysSo(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	got, _ := runQueued(t, &queue.Task{Prompt: "prove P != NP", Project: repo}, "fakemodel",
+		llm.Message{Role: "assistant", Content: `{"decision":"accept","confidence":0.8}`},
+		llm.Message{Role: "assistant", Content: "<list path=\".\"/>"},
+		llm.Message{Role: "assistant", Content: "<escalate>\nthis needs a research mathematician\n</escalate>"},
+	)
+	if got.Status != queue.StatusQueued || got.MinStrength != 3 || !strings.Contains(got.Note, "mathematician") {
+		t.Fatalf("task = %+v", got)
+	}
+	if got.Attempts[0].Outcome != "escalate" {
+		t.Errorf("attempt = %+v", got.Attempts[0])
+	}
+}
+
+func TestRunTaskStopsALoopingModel(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	same := llm.Message{Role: "assistant", Content: "<list path=\".\"/>"}
+	got, _ := runQueued(t, &queue.Task{Prompt: "do something", Project: repo, Assessed: true}, "fakemodel",
+		same, same, same, same, same)
+	if got.Attempts[0].Outcome != "stuck" || got.MinStrength != 3 {
+		t.Fatalf("a model repeating itself should be stopped and escalated: %+v", got)
+	}
+}
+
+func TestUnattendedCommandsAreLimited(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	got, f := runQueued(t, &queue.Task{Prompt: "clean up", Project: repo, Assessed: true}, "fakemodel",
+		llm.Message{Role: "assistant", Content: "<exec>\nrm -rf main.go\n</exec>"},
+		llm.Message{Role: "assistant", Content: "<done>\nnothing to do\n</done>"},
+	)
+	if _, err := os.Stat(repo + "/main.go"); err != nil {
+		t.Fatal("main.go must survive")
+	}
+	reqs := f.RequestsFor("fakemodel")
+	last := fmt.Sprint(reqs[len(reqs)-1]["messages"])
+	if !strings.Contains(last, "refused: not on the list of commands") {
+		t.Errorf("the model should be told the command was refused")
+	}
+	if got.Status != queue.StatusDone {
+		t.Errorf("status = %s", got.Status)
+	}
+}
+
+func TestChatTask(t *testing.T) {
+	got, _ := runQueued(t, &queue.Task{Prompt: "what is 2+2?", Project: t.TempDir(), Kind: queue.KindChat}, "fakemodel",
+		llm.Message{Role: "assistant", Content: "4"})
+	if got.Status != queue.StatusDone || got.Result != "4" {
+		t.Errorf("task = %+v", got)
+	}
+}
+
+func TestPinIsIgnoredWhenTooWeak(t *testing.T) {
+	cfg := testkit.Home(t)
+	cfg.Models = []config.ModelSpec{testkit.Spec("small", 2, false), testkit.Spec("strong", 4, true)}
+	pinned := &queue.Task{Kind: queue.KindAgent, Model: "small", MinStrength: 3, Created: time.Now()}
+	s, _, note := chooseModel(pinned, cfg, MachineState{}, 1, true, true, 0)
+	if s == nil || s.Name != "strong" {
+		t.Errorf("an escalated task must not stay on its weak pinned model: %v %q", s, note)
+	}
+}
+
+func TestDoneWaitsForFailingChecks(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	os.WriteFile(repo+"/.machinefriends.json", []byte(`{"test": "go vet ./..."}`), 0644)
+	exec.Command("git", "-C", repo, "add", ".").Run()
+	exec.Command("git", "-C", repo, "commit", "-qm", "config").Run()
+	got, f := runQueued(t, &queue.Task{Prompt: "break it, then fix it", Project: repo, Assessed: true}, "fakemodel",
+		llm.Message{Role: "assistant", Content: "<write path=\"bad.go\">\npackage main\n\nfunc broken( {\n</write>\n<done>\nall done\n</done>"},
+		llm.Message{Role: "assistant", Content: "<read path=\"bad.go\"/>"},
+		llm.Message{Role: "assistant", Content: "<write path=\"bad.go\">\npackage main\n\nfunc fixed() {}\n</write>\n<done>\nfixed\n</done>"},
+	)
+	if got.Status != queue.StatusReview || got.Result != "fixed" {
+		t.Fatalf("task = %+v", got)
+	}
+	if n := len(f.RequestsFor("fakemodel")); n != 3 {
+		t.Errorf("the first done must be refused while the checks fail: %d model calls", n)
+	}
+}
+
+func TestStandingOrders(t *testing.T) {
+	cfg := testkit.Home(t)
+	cfg.Standing = []config.StandingOrder{
+		{Name: "nightly", Project: "~/somewhere", Command: []string{"true"}, IntervalMinutes: 60, Priority: -10, Enabled: true},
+		{Name: "off", Project: "/tmp", Command: []string{"true"}, Enabled: false},
+	}
+	w := &Worker{Running: map[string]*RunningTask{}, Used: map[string]bool{}}
+	if n := w.enqueueStanding(cfg, nil); n != 1 {
+		t.Fatalf("one enabled order is due, queued %d", n)
+	}
+	tasks, _ := queue.ListTasks()
+	got := tasks[0]
+	home, _ := os.UserHomeDir()
+	if got.Kind != queue.KindCommand || got.Group != "standing:nightly" || got.Priority != -10 || got.Project != home+"/somewhere" {
+		t.Errorf("task = %+v", got)
+	}
+	if n := w.enqueueStanding(cfg, tasks); n != 0 {
+		t.Error("no second task while the first is unfinished")
+	}
+	queue.Update(got.ID, func(t *queue.Task) error { t.Status = queue.StatusDone; return nil })
+	tasks, _ = queue.ListTasks()
+	if n := w.enqueueStanding(cfg, tasks); n != 0 {
+		t.Error("not again before the interval has passed")
+	}
+	cfg.Standing[0].IntervalMinutes = 0
+	if n := w.enqueueStanding(cfg, tasks); n != 1 {
+		t.Error("due again once the interval has passed")
+	}
+}
+
+func TestCommandTask(t *testing.T) {
+	dir := t.TempDir()
+	got, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "write a file",
+		Command: []string{"sh", "-c", "echo made > out.txt; echo to the log"}}, "unused")
+	if got.Status != queue.StatusDone {
+		t.Fatalf("task = %+v", got)
+	}
+	if b, _ := os.ReadFile(dir + "/out.txt"); string(b) != "made\n" {
+		t.Errorf("the command should run in the project folder: %q", b)
+	}
+	if log, _ := os.ReadFile(queue.TaskLog(got.ID)); !strings.Contains(string(log), "to the log") {
+		t.Error("command output belongs in the task log")
+	}
+	failing, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "fail", Command: []string{"false"}}, "unused")
+	if failing.Status != queue.StatusQueued || failing.Attempts[0].Outcome != "failed" {
+		t.Errorf("a failing command is retried: %+v", failing)
+	}
+}
+
+func TestFinalOutcomeRules(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	// A cancel that arrives while the attempt runs wins over its outcome.
+	got, _ := runQueued(t, &queue.Task{Prompt: "x", Project: repo, Assessed: true, Kind: queue.KindChat}, "fakemodel",
+		llm.Message{Role: "assistant", Content: "answer"})
+	if got.Status != queue.StatusDone {
+		t.Fatalf("baseline: %s", got.Status)
+	}
+	cfg, _ := config.Load()
+	small := testkit.Spec("small", 2, false)
+	paused := &queue.Task{Attempts: []queue.Attempt{{Outcome: "paused"}, {Outcome: "paused"}, {Outcome: "budget"}, {Outcome: "unavailable"}, {Outcome: "failed"}}}
+	applyOutcome(paused, "failed", "boom", small, cfg)
+	if paused.Status != queue.StatusQueued {
+		t.Errorf("pauses and budget stops are not failures: %s", paused.Status)
+	}
+	b := &queue.Task{}
+	applyOutcome(b, "budget", "", small, cfg)
+	if !b.CloudAfter.After(time.Now()) {
+		t.Error("a budget stop keeps the task off the cloud until tomorrow")
+	}
+	cfg.Models = []config.ModelSpec{testkit.Spec("cloud", 2, true)}
+	if s, _, _ := chooseModel(b, cfg, MachineState{}, 9, true, true, 0); s != nil {
+		t.Error("no cloud before CloudAfter")
+	}
+}
+
+func TestChainKeepsWorkPastAnEmptyPart(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	testkit.Home(t)
+	testkit.UseCapture(t)
+	wd, _ := os.Getwd()
+	t.Cleanup(func() { os.Chdir(wd) })
+	// part 1 made a commit on its branch; part 2 made none (status done)
+	tools.RunGit(repo, "branch", "mf/p1")
+	wt := t.TempDir() + "/wt"
+	tools.RunGit(repo, "worktree", "add", wt, "mf/p1")
+	os.WriteFile(wt+"/one.txt", []byte("1\n"), 0644)
+	tools.RunGit(wt, "add", ".")
+	tools.RunGit(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "part 1")
+	tools.RunGit(repo, "worktree", "remove", "--force", wt)
+	tools.RunGit(repo, "branch", "mf/p2", "mf/p1")
+	p2 := &queue.Task{ID: "p2", Prompt: "nothing", Project: repo, Status: queue.StatusDone, Branch: "mf/p2"}
+	queue.Add(p2)
+	p3 := &queue.Task{ID: "p3", Prompt: "third", Project: repo, After: "p2"}
+	queue.Add(p3)
+	wt3, err := PrepareWorktree(p3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(wt3 + "/one.txt"); err != nil {
+		t.Error("part 3 must start from part 2's branch, which carries part 1's work")
+	}
+}

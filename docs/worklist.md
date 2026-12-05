@@ -1,0 +1,234 @@
+# The worklist
+
+MachineFriends has two halves:
+
+- **The REPL** (`machinefriends`): you talk to one or more models side by side,
+  with their settings and context use visible. That's for poking at models.
+- **The worklist**: any project on this Mac can hand MachineFriends a task. A
+  background **worker** decides when and where each task runs: on a local model
+  when the Mac is free, on a cloud model (Amazon Bedrock) when it isn't and the
+  queue backs up, or on a stronger model when a task turns out to be too hard.
+
+```
+ project ──submit──► queue ──► worker ──► local model  (Mac free)
+                       ▲         │   └──► cloud model  (Mac busy + queue deep,
+                       │         │                      or task needs a stronger model)
+                       └─────────┘
+               escalate / split / pause / retry
+```
+
+## Quick start
+
+```sh
+machinefriends worker                 # in a terminal tab; leave it running
+
+cd ~/Documents/Code/some-project
+machinefriends submit "Add a --dry-run flag to the sync command, with a test"
+machinefriends queue                  # or ctrl-w inside machinefriends
+machinefriends show <id>              # attempts, result, diff summary
+machinefriends apply <id>             # put the change in your working tree, uncommitted
+```
+
+Inside the REPL the same commands exist as `/submit`, `/queue`, `/task`,
+`/cancel`, `/retry`, `/answer`, `/apply`, `/discard`, `/status`, `/spend`, and
+**ctrl-w** opens the worklist panel. The status bar always shows a summary
+(`queue: 1 running · 2 queued`).
+
+## What a task goes through
+
+1. **Assessment.** Before touching anything, the model is asked whether it
+   should take the task on: `accept`, `split` (into 2-6 ordered parts),
+   `escalate` (needs a stronger model) or `clarify` (asks you a question). The
+   prompt tells the model that handing a task up is a good outcome, and an
+   `accept` with confidence under 0.4 counts as an escalation. This is the
+   "don't be too eager" part.
+2. **Work** in a **git worktree** of the project, on branch `mf/<task id>`,
+   under `~/.machinefriends/tasks/<id>/`. Your own checkout is never touched.
+   While working, the model can still stop with `<escalate>why</escalate>`.
+3. **Checks.** `<done>` only counts once the project's checks pass: `go test
+   ./...` for Go modules, or the `test` command in `.machinefriends.json`. If
+   they fail, the model is told why and keeps going.
+4. **Result.** Changes are committed to the task's branch and the task waits in
+   `review`. `apply` copies the change into your working tree (uncommitted);
+   `discard` deletes the branch. Nothing is merged or pushed for you.
+
+| Status | Meaning |
+|---|---|
+| `queued` | waiting; the note says why (machine busy, waiting for another task…) |
+| `running` | a task process is working; progress shows turn and last action |
+| `review` | finished with changes on its branch |
+| `done` | finished: an answer (chat tasks), applied, or nothing to change |
+| `split` | broken into parts (shown with ↳); finishes when they do |
+| `needs-input` | the model asked a question: `answer <id> "..."` |
+| `blocked` | no allowed model is strong enough (e.g. a local-only task that needs the cloud) |
+| `failed` / `cancelled` | gave up after several attempts / stopped by you |
+
+**Split tasks form a chain**: each part starts from the previous part's branch,
+so the last part's branch holds the combined work, and the parent points to it.
+Independent tasks each start from your `HEAD`; they don't see each other's
+unmerged branches (use `--after <id>` to build on one).
+
+**Escalation**: when a model escalates, gets stuck (runs out of turns, repeats
+itself, stops without finishing) or times out, the task's required strength
+goes up by one and its worktree is reset, so the stronger model starts clean.
+`retry <id> --stronger` or `--strength N` does the same by hand.
+
+## When things run: being mindful of the Mac
+
+The worker checks the machine every few seconds. Local model work runs only
+when the Mac is **free**; it is **busy** when any of these is true (each can be
+switched off in the config):
+
+- a heavy app is running (Final Cut Pro, DaVinci Resolve, Premiere, After
+  Effects, Logic Pro, Blender, Motion, Compressor, Cinema 4D, Unreal Editor;
+  edit `busy.heavy_apps`)
+- you used the keyboard or mouse in the last 5 minutes (`busy.active_minutes`)
+- it's on battery
+- macOS reports memory pressure
+
+When the Mac becomes busy, running local tasks are **paused** at their next
+turn: the conversation is saved and the task goes back in the queue. If a heavy
+app or memory pressure was the reason, the worker also **unloads** the models it
+loaded, to give the memory back.
+
+A paused or waiting task goes to the **cloud** instead when:
+
+- the queue is deep (`overflow.queue_depth`, default 3 tasks waiting), or
+- it has waited a while (`overflow.max_wait_minutes`, default 30), or
+- no local model is strong enough for it,
+
+and the task is allowed to use the cloud and today's budget isn't spent. A
+paused conversation resumes on whichever model picks it up next.
+
+Your own chats in the REPL are never paused: the rules apply to queued work only.
+
+## Models, strength and cost
+
+`~/.machinefriends/config.json` (written with defaults on first use) lists the
+models the worker may use, each with a **strength** from 1 to 5. The worker uses
+the cheapest model that is strong enough, preferring local ones.
+
+| name | model | strength | price per 1M tokens (in / out) |
+|---|---|---|---|
+| local-coder | qwen3-coder:30b | 2 | free |
+| local-big | qwen3-next:80b-a3b | 3 | free |
+| cloud-coder | Bedrock qwen3-coder-30b | 2 | $0.18 / $0.70 |
+| cloud-next | Bedrock qwen3-next-80b | 3 | ~$0.50 / $2.00 (estimate) |
+| cloud-devstral | Bedrock Devstral 2 123B | 4 | $0.48 / $2.40 |
+
+Prices marked as estimates aren't in the AWS price list API; check your bill
+and adjust `bedrock.prices`.
+
+**Claude models aren't in the default list**: on Bedrock they need Anthropic's
+"use case details" form approved for the AWS account first. To use them anyway,
+add them to `models` (e.g. `bedrock:eu.anthropic.claude-sonnet-4-6`, strength
+5); their estimated prices are already in `bedrock.prices`.
+
+A model that can't be used (no access, not installed in Ollama) is marked
+**unavailable** for 30 minutes and the worker uses the next one, so a broken
+model never burns a task's attempts.
+
+**Budget**: `bedrock.daily_budget_usd` (default $2). Before every cloud call
+the worst case (whole prompt + longest allowed reply) is checked against what
+was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
+`machinefriends spend` shows the totals.
+
+## Privacy and safety
+
+- **Cloud use**: allowed by default (`default_cloud: "allow"`). Keep a task on
+  this Mac with `submit --local-only`, or a whole project with
+  `.machinefriends.json`: `{"cloud": "never"}`. Command tasks never go to the
+  cloud. *Projects with private data (like paddlesnitch's footage) should set
+  `"cloud": "never"`.*
+- **Commands**: unattended tasks may only run a short list of safe commands
+  (`go test`, `go build`, `go vet`, `ls`, `cat`, `git status`, `git diff`…),
+  plus the prefixes in `exec_allow` (global) or `exec` in
+  `.machinefriends.json` (per project, e.g. `["pnpm test"]`). They run
+  **without a shell**: quotes work, but nothing is expanded (no globs, `~`,
+  `$VARS`, `&&`, `|` or `>`), every path must stay inside the worktree, and
+  flags that run or write other things (`-exec`, `-toolexec`, `-vettool`, `-o`,
+  `--output`, `-c`) are refused.
+- **Files**: the file tools only reach the task's worktree (not `.git` or the
+  tool's state).
+- **Not a sandbox**: an allowed test command runs the project's code, and the
+  model wrote some of that code, so `go test` can still do anything your user
+  can. For untrusted work use a sandbox like nightshift's `sandbox.sb` (see
+  [nightshift.md](nightshift.md)); that is the next step for MachineFriends too.
+- **Budget**: parallel cloud tasks check the budget independently, so a day can
+  overshoot by roughly one reply's worst case per parallel task.
+
+## Per-project settings: `.machinefriends.json`
+
+```json
+{
+  "cloud": "never",
+  "exec": ["pnpm test", "pnpm --filter web test"],
+  "test": "pnpm test",
+  "model": "local-big"
+}
+```
+
+## Standing orders
+
+Recurring work the worker queues by itself, e.g. nightshift (see
+[nightshift.md](nightshift.md)). In `config.json`:
+
+```json
+"standing": [
+  {"name": "nightshift", "project": "~/Documents/Code/paddlesnitch.com",
+   "command": ["bash", "-c", "NIGHT_RUN_MINUTES=50 bash <(git -C ~/Documents/Code/paddlesnitch.com show origin/main:scripts/night-shift/run.sh) --once"],
+   "interval_minutes": 10, "priority": -10, "enabled": true}
+]
+```
+
+A command task is stopped after `worker.task_minutes` (default 60), so keep
+the command shorter than that (here `NIGHT_RUN_MINUTES=50`).
+
+A new task is queued when the previous one has finished and the interval has
+passed; like every task, it only starts when the machine allows.
+
+## Comparing models on a coding task
+
+The REPL compares chat replies side by side; for coding work, queue the same
+task once per model:
+
+```sh
+machinefriends submit --compare local-coder,cloud-coder,cloud-devstral "Add a Median func with tests"
+```
+
+Each runs in its own worktree (no assessment, so each actually tries), and
+`machinefriends queue` / `show` give the outcome, time, tokens and cost of each,
+with a branch per model to diff.
+
+## Files
+
+```
+~/.machinefriends/
+  config.json        models, prices, budget, busy rules, overflow, standing orders
+  queue/<id>.json    one file per task
+  tasks/<id>/        log.txt (everything the model did), conversation.json (paused), worktree/
+  spend.jsonl        every cloud call: model, tokens, cost
+  health.json        models on cooldown and why
+  worker.json        the worker's heartbeat, machine state and budget (read by the TUI)
+  worker.log         the worker's decisions
+```
+
+## Running the worker all the time
+
+A LaunchAgent starts the worker at login, in the background, and restarts it
+if it stops: `~/Library/LaunchAgents/com.machinefriends.worker.plist` runs
+`~/.local/bin/machinefriends worker` with Homebrew's tools on its `PATH`, and
+logs to `~/.machinefriends/worker.out.log` (its decisions still go to
+`worker.log`). Check on it from anywhere with `machinefriends status` or
+`/status` in the REPL.
+
+```sh
+launchctl kickstart -k gui/$(id -u)/com.machinefriends.worker   # restart, e.g. after a rebuild
+launchctl bootout gui/$(id -u)/com.machinefriends.worker        # stop until next login
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.machinefriends.worker.plist  # start again
+```
+
+Only one worker runs at a time. If you start `machinefriends worker` in a
+terminal, the background one waits (it retries every minute) and takes over
+when yours stops. Stopping a worker pauses its running tasks; they resume
+later.

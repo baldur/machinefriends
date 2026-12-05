@@ -1,0 +1,639 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/llm"
+	"github.com/baldur/machinefriends/internal/queue"
+	"github.com/baldur/machinefriends/internal/ui"
+)
+
+// The worker: one per machine (`machinefriends worker`). It decides which
+// queued task runs where, starts task processes, pauses local work when the
+// machine gets busy, and overflows to the cloud when the queue backs up.
+
+type WorkerState struct {
+	PID        int          `json:"pid"`
+	Started    time.Time    `json:"started"`
+	Heartbeat  time.Time    `json:"heartbeat"`
+	Machine    MachineState `json:"machine"`
+	Running    []string     `json:"running"`
+	SpentToday float64      `json:"spent_today"`
+	Budget     float64      `json:"budget"`
+}
+
+func workerStatePath() string { return filepath.Join(config.Home(), "worker.json") }
+
+// ReadWorkerState returns the worker's last state, and whether it looks alive.
+func ReadWorkerState() (WorkerState, bool) {
+	var st WorkerState
+	data, err := os.ReadFile(workerStatePath())
+	if err != nil || json.Unmarshal(data, &st) != nil {
+		return st, false
+	}
+	alive := time.Since(st.Heartbeat) < 2*time.Minute && syscall.Kill(st.PID, 0) == nil
+	return st, alive
+}
+
+type RunningTask struct {
+	pid     int
+	spec    config.ModelSpec
+	cloud   bool
+	adopted bool // started by an earlier worker; watched by polling its pid
+}
+
+type exitMsg struct {
+	id  string
+	pid int
+}
+
+type Worker struct {
+	Running map[string]*RunningTask
+	exited  chan exitMsg
+	Used    map[string]bool // local models this worker loaded
+	log     *os.File
+	started time.Time
+}
+
+func (w *Worker) logf(format string, args ...any) {
+	line := time.Now().Format("15:04:05") + " " + fmt.Sprintf(format, args...) + "\n"
+	if w.log != nil {
+		w.log.WriteString(line)
+	}
+	fmt.Print(line)
+}
+
+// RunWorker runs the scheduling loop. With once, it returns when nothing is
+// running and nothing more can start.
+func RunWorker(once bool) error {
+	if err := os.MkdirAll(config.Home(), 0755); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(config.Home(), "worker.lock"), os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return errors.New("a worker is already running on this machine")
+	}
+	logFile, _ := os.OpenFile(filepath.Join(config.Home(), "worker.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	w := &Worker{Running: map[string]*RunningTask{}, exited: make(chan exitMsg, 16), Used: map[string]bool{}, log: logFile, started: time.Now()}
+	w.logf("worker started (pid %d)", os.Getpid())
+
+	// Stopping the worker asks its tasks to pause at their next turn (their
+	// conversations are saved); a later worker resumes or adopts them.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stop)
+
+	for {
+		cfg, err := config.Load()
+		if err != nil {
+			w.logf("config: %v", err)
+		}
+		machine := SampleMachine(cfg.Busy)
+		started := w.schedule(cfg, machine)
+		w.saveState(cfg, machine)
+		if once && started == 0 && len(w.Running) == 0 {
+			w.logf("nothing left to do")
+			return nil
+		}
+		poll := time.Duration(max(cfg.Worker.PollSeconds, 1)) * time.Second
+		select {
+		case e := <-w.exited:
+			w.reap(e.id, e.pid)
+		case <-stop:
+			for id := range w.Running {
+				queue.Update(id, func(t *queue.Task) error {
+					if t.Control == "" {
+						t.Control = "pause"
+					}
+					return nil
+				})
+			}
+			w.logf("worker stopping; %d running task(s) asked to pause", len(w.Running))
+			os.Remove(workerStatePath())
+			return nil
+		case <-time.After(poll):
+		}
+	}
+}
+
+func (w *Worker) saveState(cfg config.Config, m MachineState) {
+	st := WorkerState{PID: os.Getpid(), Started: w.started, Heartbeat: time.Now(), Machine: m,
+		SpentToday: llm.SpentToday(), Budget: cfg.Bedrock.DailyBudgetUSD}
+	for id := range w.Running {
+		st.Running = append(st.Running, id)
+	}
+	sort.Strings(st.Running)
+	if data, err := json.MarshalIndent(st, "", "  "); err == nil {
+		config.WriteFileAtomic(workerStatePath(), data)
+	}
+}
+
+func (w *Worker) reap(id string, pid int) {
+	rt := w.Running[id]
+	if rt == nil || rt.pid != pid {
+		return // an exit from an older process of this task
+	}
+	delete(w.Running, id)
+	queue.Update(id, func(t *queue.Task) error {
+		if t.Status != queue.StatusRunning || t.PID != pid {
+			return ErrSkip // the process recorded its outcome
+		}
+		if a := t.LastAttempt(); a != nil && a.Ended.IsZero() {
+			a.Ended, a.Outcome, a.Summary = time.Now(), "crashed", "the task process exited unexpectedly"
+		}
+		cfg, _ := config.Load()
+		applyOutcome(t, "crashed", "the task process exited unexpectedly", rt.spec, cfg)
+		t.PID = 0
+		return nil
+	})
+	t, _ := queue.Read(id)
+	if t != nil {
+		w.logf("task %s finished an attempt on %s: %s %s", id, rt.spec.Name, t.Status, t.Note)
+	}
+}
+
+// schedule makes one round of decisions and returns how many tasks started.
+func (w *Worker) schedule(cfg config.Config, m MachineState) int {
+	tasks, err := queue.ListTasks()
+	if err != nil {
+		w.logf("queue: %v", err)
+		return 0
+	}
+	byID := map[string]*queue.Task{}
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+
+	// Adopted task processes are watched by pid.
+	for id, rt := range w.Running {
+		if rt.adopted && !isTaskProcess(rt.pid, id) {
+			w.reap(id, rt.pid)
+		}
+	}
+	// Tasks still running from an earlier worker are adopted; tasks marked
+	// running with no process left are requeued.
+	for _, t := range tasks {
+		if t.Status == queue.StatusRunning && w.Running[t.ID] == nil && t.PID != 0 && isTaskProcess(t.PID, t.ID) {
+			spec := config.ModelSpec{Name: "unknown"}
+			if a := t.LastAttempt(); a != nil {
+				if s, ok := cfg.Spec(a.Model); ok {
+					spec = s
+				} else {
+					spec.Name = a.Model
+				}
+			}
+			w.Running[t.ID] = &RunningTask{pid: t.PID, spec: spec, cloud: spec.Cloud(), adopted: true}
+			w.logf("adopted running task %s (pid %d)", t.ID, t.PID)
+			continue
+		}
+		if t.Status == queue.StatusRunning && w.Running[t.ID] == nil {
+			w.logf("task %s was left running; requeueing", t.ID)
+			pid := t.PID
+			queue.Update(t.ID, func(t *queue.Task) error {
+				if t.Status != queue.StatusRunning || t.PID != pid {
+					return ErrSkip
+				}
+				if a := t.LastAttempt(); a != nil && a.Ended.IsZero() {
+					a.Ended, a.Outcome = time.Now(), "crashed"
+				}
+				t.Status, t.PID, t.Note, t.Control = queue.StatusQueued, 0, "requeued after an interrupted run", ""
+				return nil
+			})
+			t.Status = queue.StatusQueued
+		}
+	}
+
+	// Cancellation and pausing of running tasks.
+	for id, rt := range w.Running {
+		t := byID[id]
+		if t == nil {
+			continue
+		}
+		if t.Control == "cancel" {
+			w.logf("cancelling %s", id)
+			syscall.Kill(-rt.pid, syscall.SIGTERM)
+			continue
+		}
+		if !rt.cloud && m.Busy && t.Control == "" {
+			w.logf("pausing %s: %s", id, m)
+			queue.Update(id, func(t *queue.Task) error { t.Control = "pause"; return nil })
+		}
+	}
+	w.unloadIfNeeded(m)
+
+	if w.enqueueStanding(cfg, tasks) > 0 {
+		tasks, _ = queue.ListTasks()
+		byID = map[string]*queue.Task{}
+		for _, t := range tasks {
+			byID[t.ID] = t
+		}
+	}
+
+	// Split tasks finish when their parts have.
+	for _, t := range tasks {
+		if t.Status == queue.StatusSplit {
+			w.finishSplit(t, byID)
+		}
+	}
+
+	// Candidates: queued tasks whose dependency has finished.
+	var waiting []*queue.Task
+	for _, t := range tasks {
+		depBlocked := t.Status == queue.StatusBlocked && t.After != "" && strings.HasPrefix(t.Note, "the task it builds on")
+		if (t.Status != queue.StatusQueued && !depBlocked) || w.Running[t.ID] != nil {
+			continue
+		}
+		if t.After != "" {
+			dep := byID[t.After]
+			switch {
+			case dep == nil || dep.Status == queue.StatusReview || dep.Status == queue.StatusDone:
+				if depBlocked { // its dependency was retried and finished
+					w.SetNote(t, queue.StatusQueued, "")
+					t.Status = queue.StatusQueued
+				}
+			case dep.Status == queue.StatusFailed || dep.Status == queue.StatusBlocked || dep.Status == queue.StatusCancelled:
+				w.SetNote(t, queue.StatusBlocked, "the task it builds on ("+dep.ID+") did not finish: "+dep.Status)
+				continue
+			default:
+				w.SetNote(t, queue.StatusQueued, "waiting for "+dep.ID+" to finish first")
+				continue
+			}
+		}
+		waiting = append(waiting, t)
+	}
+	sort.SliceStable(waiting, func(i, j int) bool {
+		if waiting[i].Priority != waiting[j].Priority {
+			return waiting[i].Priority > waiting[j].Priority
+		}
+		return waiting[i].Created.Before(waiting[j].Created)
+	})
+
+	local, cloud := 0, 0
+	for _, rt := range w.Running {
+		if rt.cloud {
+			cloud++
+		} else {
+			local++
+		}
+	}
+	spent := llm.SpentToday()
+	started := 0
+	for i, t := range waiting {
+		depth := len(waiting) - i // tasks waiting, this one included
+		spec, status, note := chooseModel(t, cfg, m, depth, local < cfg.Worker.LocalParallel,
+			cloud < cfg.Worker.CloudParallel, spent)
+		if spec == nil {
+			w.SetNote(t, status, note)
+			continue
+		}
+		if t.Kind == queue.KindCommand {
+			// The command may run its own model (nightshift checks that no
+			// other model is loaded), so make room first.
+			w.unloadModels("before " + t.Title)
+		}
+		if !spec.Cloud() && t.Kind != queue.KindCommand && !ollamaUp() {
+			w.SetNote(t, queue.StatusQueued, "waiting: Ollama isn't running")
+			continue
+		}
+		if err := w.Start(t, *spec); err != nil {
+			if !errors.Is(err, ErrSkip) {
+				w.SetNote(t, queue.StatusQueued, "could not start: "+err.Error())
+			}
+			continue
+		}
+		started++
+		if spec.Cloud() {
+			cloud++
+		} else {
+			local++
+		}
+	}
+	return started
+}
+
+// SetNote changes a task's status and note, but only if nobody changed its
+// status since this round read it (a cancel must not be overwritten).
+func (w *Worker) SetNote(t *queue.Task, status, note string) {
+	if t.Status == status && t.Note == note {
+		return
+	}
+	seen := t.Status
+	queue.Update(t.ID, func(t *queue.Task) error {
+		if t.Status != seen {
+			return ErrSkip
+		}
+		t.Status, t.Note = status, note
+		return nil
+	})
+}
+
+// chooseModel picks the model for a queued task, or explains why it waits.
+// Local models are preferred when the machine is free; cloud models are
+// used when no local model is strong enough, or when the machine is busy
+// and the queue has backed up (or a task waited too long).
+func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, localFree, cloudFree bool, spent float64) (*config.ModelSpec, string, string) {
+	busyNote := "waiting: machine " + m.String()
+	if t.Kind == queue.KindCommand {
+		switch {
+		case m.Busy:
+			return nil, queue.StatusQueued, busyNote
+		case !localFree:
+			return nil, queue.StatusQueued, "waiting for the running local task"
+		}
+		return &config.ModelSpec{Name: "command", Model: "command"}, "", ""
+	}
+
+	cloudOK := queue.CloudAllowed(t, cfg) && !time.Now().Before(t.CloudAfter)
+	budgetLeft := spent < cfg.Bedrock.DailyBudgetUSD*0.95
+	minS := max(1, t.MinStrength)
+
+	var locals, clouds []config.ModelSpec
+	health := loadHealth()
+	var downNotes []string
+	usable := func(s config.ModelSpec) bool {
+		if down, why := unavailable(s.Name, health); down {
+			downNotes = append(downNotes, s.Name+" unavailable ("+ui.TruncRunes(why, 80)+")")
+			return false
+		}
+		return true
+	}
+	pinned, pinOK := config.ModelSpec{}, false
+	if t.Model != "" {
+		if pinned, pinOK = cfg.Spec(t.Model); !pinOK {
+			pinned, pinOK = config.ModelSpec{Name: t.Model, Model: t.Model, Strength: minS, Ctx: 32768}, true
+		}
+		// A pin is ignored once the task needs a stronger model than it.
+		pinOK = pinned.Strength >= minS
+	}
+	if pinOK && usable(pinned) {
+		s := pinned
+		if s.Cloud() {
+			clouds = append(clouds, s)
+		} else {
+			locals = append(locals, s)
+		}
+	} else {
+		for _, s := range cfg.SortedModels() {
+			if s.Strength < minS || !usable(s) {
+				continue
+			}
+			if s.Cloud() {
+				clouds = append(clouds, s)
+			} else {
+				locals = append(locals, s)
+			}
+		}
+		sort.SliceStable(clouds, func(i, j int) bool {
+			if clouds[i].Strength != clouds[j].Strength {
+				return clouds[i].Strength < clouds[j].Strength
+			}
+			pi, pj := cfg.Price(strings.TrimPrefix(clouds[i].Model, config.BedrockPrefix)), cfg.Price(strings.TrimPrefix(clouds[j].Model, config.BedrockPrefix))
+			return pi.OutputPerM < pj.OutputPerM
+		})
+	}
+
+	if len(locals) > 0 && !m.Busy && localFree {
+		return &locals[0], "", ""
+	}
+
+	since := t.Created
+	if a := t.LastAttempt(); a != nil && !a.Ended.IsZero() {
+		since = a.Ended
+	}
+	waited := time.Since(since)
+	overflow := depth >= max(cfg.Overflow.QueueDepth, 1) || waited.Minutes() >= cfg.Overflow.MaxWaitMinutes
+	needCloud := len(locals) == 0
+
+	if len(clouds) > 0 && cloudOK && budgetLeft && cloudFree && (needCloud || overflow) {
+		return &clouds[0], "", ""
+	}
+
+	switch {
+	case len(locals) == 0 && len(clouds) == 0 && len(downNotes) > 0:
+		return nil, queue.StatusQueued, fmt.Sprintf("waiting: needs strength %d; %s", minS, strings.Join(downNotes, "; "))
+	case len(locals) == 0 && len(clouds) == 0:
+		return nil, queue.StatusBlocked, fmt.Sprintf("needs strength %d; no configured model is that strong", minS)
+	case needCloud && !cloudOK:
+		return nil, queue.StatusBlocked, fmt.Sprintf("needs strength %d, which only cloud models have, and this task is local-only", minS)
+	case needCloud && !budgetLeft:
+		return nil, queue.StatusQueued, fmt.Sprintf("waiting: needs a cloud model (strength %d) but today's budget is spent", minS)
+	case needCloud:
+		return nil, queue.StatusQueued, "waiting for a free cloud slot"
+	case !localFree && !m.Busy:
+		return nil, queue.StatusQueued, "waiting for the local model (another task is running)"
+	}
+	note := busyNote
+	switch {
+	case !cloudOK:
+		note += " (local-only task)"
+	case !budgetLeft:
+		note += " (cloud budget spent for today)"
+	case len(clouds) > 0:
+		note += fmt.Sprintf(" (goes to the cloud when %d tasks wait or after %.0f min)", cfg.Overflow.QueueDepth, cfg.Overflow.MaxWaitMinutes)
+	}
+	if !m.Busy {
+		note = "waiting for the local model (another task is running)"
+	}
+	return nil, queue.StatusQueued, note
+}
+
+func (w *Worker) Start(t *queue.Task, spec config.ModelSpec) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(queue.TaskDir(t.ID), 0755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(queue.TaskLog(t.ID), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	// Claim the task under the lock: only a task that is still queued (or
+	// re-queued from a dependency block) and not being cancelled may start.
+	if _, err := queue.Update(t.ID, func(cur *queue.Task) error {
+		if cur.Status != queue.StatusQueued || cur.Control == "cancel" {
+			return ErrSkip
+		}
+		cur.Status, cur.Note, cur.PID = queue.StatusRunning, "starting on "+spec.Name, 0
+		return nil
+	}); err != nil {
+		out.Close()
+		return err
+	}
+	cmd := exec.Command(exe, "run-task", t.ID, "--model", spec.Name)
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.Env = os.Environ()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		out.Close()
+		queue.Update(t.ID, func(cur *queue.Task) error { cur.Status = queue.StatusQueued; return nil })
+		return err
+	}
+	pid := cmd.Process.Pid
+	queue.Update(t.ID, func(cur *queue.Task) error {
+		if cur.Status == queue.StatusRunning && cur.PID == 0 {
+			cur.PID, cur.Note = pid, "started on "+spec.Name
+		}
+		return nil
+	})
+	w.Running[t.ID] = &RunningTask{pid: pid, spec: spec, cloud: spec.Cloud()}
+	if !spec.Cloud() && spec.Model != "command" {
+		w.Used[spec.Model] = true
+	}
+	w.logf("started %s on %s: %s", t.ID, spec.Name, t.Title)
+	go func(id string) {
+		cmd.Wait()
+		out.Close()
+		w.exited <- exitMsg{id, pid}
+	}(t.ID)
+	return nil
+}
+
+// enqueueStanding queues a task for each standing order that is due: none
+// of its tasks is unfinished and the last one finished an interval ago.
+func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
+	added := 0
+	for _, o := range cfg.Standing {
+		if !o.Enabled || o.Name == "" {
+			continue
+		}
+		group := "standing:" + o.Name
+		var last time.Time
+		pending := false
+		for _, t := range tasks {
+			if t.Group != group {
+				continue
+			}
+			if !t.Finished() {
+				pending = true
+				break
+			}
+			if t.Updated.After(last) {
+				last = t.Updated
+			}
+		}
+		if pending || time.Since(last).Minutes() < o.IntervalMinutes {
+			continue
+		}
+		kind := o.Kind
+		if kind == "" {
+			kind = queue.KindCommand
+		}
+		prompt := o.Prompt
+		if prompt == "" {
+			prompt = strings.Join(o.Command, " ")
+		}
+		t := &queue.Task{Title: "standing: " + o.Name, Prompt: prompt, Project: config.ExpandHome(o.Project), Kind: kind,
+			Command: o.Command, Cloud: o.Cloud, Priority: o.Priority, Group: group}
+		if err := queue.Add(t); err != nil {
+			w.logf("standing order %s: %v", o.Name, err)
+			continue
+		}
+		w.logf("queued %s from standing order %s", t.ID, o.Name)
+		added++
+	}
+	return added
+}
+
+// finishSplit closes a split task when all its parts are finished.
+func (w *Worker) finishSplit(t *queue.Task, byID map[string]*queue.Task) {
+	var last *queue.Task
+	for _, id := range t.Children {
+		c := byID[id]
+		if c == nil {
+			continue
+		}
+		switch c.Status {
+		case queue.StatusReview, queue.StatusDone:
+			last = c
+		case queue.StatusFailed, queue.StatusBlocked, queue.StatusCancelled:
+			w.SetNote(t, queue.StatusFailed, "part "+c.ID+" ended "+c.Status+": "+c.Note)
+			return
+		default:
+			return // still in progress
+		}
+	}
+	queue.Update(t.ID, func(t *queue.Task) error {
+		t.Status, t.Note = queue.StatusDone, "all parts finished"
+		if last != nil && last.Branch != "" {
+			t.Status, t.Branch, t.Base = queue.StatusReview, last.Branch, ""
+			t.Result = "all parts finished; branch " + last.Branch + " has the combined work"
+		}
+		return nil
+	})
+	w.logf("split task %s finished", t.ID)
+}
+
+// unloadIfNeeded frees memory for whatever made the machine busy: once no
+// local task runs, models this worker loaded are unloaded from Ollama.
+func (w *Worker) unloadIfNeeded(m MachineState) {
+	if !m.Busy || m.FreeMemory || len(w.Used) == 0 {
+		return
+	}
+	for _, rt := range w.Running {
+		if !rt.cloud {
+			return // still stopping
+		}
+	}
+	w.unloadModels(m.String())
+}
+
+// unloadModels unloads the local models this worker loaded.
+func (w *Worker) unloadModels(why string) {
+	for model := range w.Used {
+		body, _ := json.Marshal(map[string]any{"model": model, "keep_alive": 0})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, llm.OllamaURL()+"/api/generate", bytes.NewReader(body))
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+			w.logf("unloaded %s (%s)", model, why)
+		}
+		cancel()
+		delete(w.Used, model)
+	}
+}
+
+// ErrSkip aborts a task update without an error worth reporting.
+var ErrSkip = errors.New("skipped")
+
+// isTaskProcess checks that pid is really the task process for id, so a
+// reused pid (after a reboot) is never adopted or signalled.
+func isTaskProcess(pid int, id string) bool {
+	if pid <= 0 || syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	out, err := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && strings.Contains(string(out), "run-task "+id)
+}
+
+func ollamaUp() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, llm.OllamaURL()+"/api/tags", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}

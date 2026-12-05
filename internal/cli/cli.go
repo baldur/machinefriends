@@ -1,0 +1,607 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mattn/go-isatty"
+
+	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/llm"
+	"github.com/baldur/machinefriends/internal/queue"
+	"github.com/baldur/machinefriends/internal/tools"
+	"github.com/baldur/machinefriends/internal/ui"
+	"github.com/baldur/machinefriends/internal/worker"
+)
+
+// Subcommands for the work queue. Any project on the machine can hand work
+// to MachineFriends with `machinefriends submit`.
+
+var Subcommands = map[string]func(args []string) error{
+	"submit":   Submit,
+	"queue":    Queue,
+	"ls":       Queue,
+	"show":     Show,
+	"cancel":   Cancel,
+	"retry":    Retry,
+	"answer":   Answer,
+	"apply":    Apply,
+	"discard":  Discard,
+	"status":   Status,
+	"spend":    Spend,
+	"worker":   cliWorker,
+	"run-task": cliRunTask,
+}
+
+const QueueHelp = `work queue:
+  machinefriends submit [flags] "task"   queue a task for the current project
+      --project DIR      project folder (default: current directory)
+      --title TEXT       short title (default: from the task)
+      --priority N       higher runs first (default 0)
+      --local-only       never send this task to a cloud model
+      --cloud-ok         may use cloud models even if the project says no
+      --model NAME       pin a model (a name from config.json, or a model id)
+      --compare A,B      send the same task to several models, one task each
+      --kind KIND        agent (default: changes code), chat (an answer)
+                         or command (run what follows --, when the machine is free)
+      --after ID         start from the branch of an earlier task
+      a task of "-" reads it from stdin
+  machinefriends queue [--all]           list tasks (finished ones from the last day)
+  machinefriends show ID [--log]         details, attempts, result, diff summary
+  machinefriends cancel ID               stop a task
+  machinefriends retry ID [--stronger|--strength N]  run it again, optionally with a stronger model
+  machinefriends answer ID "text"        answer a task's question and queue it again
+  machinefriends apply ID                apply a reviewed task's changes to the project (uncommitted)
+  machinefriends discard ID              throw a task's branch away
+  machinefriends status                  worker, machine, budget and queue at a glance
+  machinefriends spend                   cloud spending
+  machinefriends worker [--once]         run the scheduler (keep it running in a terminal)
+`
+
+func Submit(args []string) error {
+	t := &queue.Task{}
+	var compare []string
+	project := "."
+	var words []string
+	needsValue := map[string]bool{"--project": true, "--title": true, "--priority": true, "--model": true,
+		"--compare": true, "--kind": true, "--after": true}
+	for i := 0; i < len(args); i++ {
+		if needsValue[args[i]] && i+1 >= len(args) {
+			return fmt.Errorf("%s needs a value", args[i])
+		}
+		next := func() string {
+			i++
+			return args[i]
+		}
+		switch args[i] {
+		case "--project":
+			project = next()
+		case "--title":
+			t.Title = next()
+		case "--priority":
+			n, err := strconv.Atoi(next())
+			if err != nil {
+				return errors.New("--priority needs a number")
+			}
+			t.Priority = n
+		case "--local-only":
+			t.Cloud = "never"
+		case "--cloud-ok":
+			t.Cloud = "allow"
+		case "--model":
+			t.Model = next()
+		case "--compare":
+			compare = strings.Split(next(), ",")
+		case "--kind":
+			t.Kind = next()
+		case "--after":
+			ref, err := queue.Find(next())
+			if err != nil {
+				return err
+			}
+			t.After = ref.ID
+		case "--":
+			t.Command = args[i+1:]
+			i = len(args)
+		default:
+			if strings.HasPrefix(args[i], "--") {
+				return fmt.Errorf("unknown flag %s", args[i])
+			}
+			words = append(words, args[i])
+		}
+	}
+	prompt := strings.Join(words, " ")
+	if prompt == "-" || (prompt == "" && len(t.Command) == 0 && !isatty.IsTerminal(os.Stdin.Fd())) {
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		prompt = strings.TrimSpace(string(data))
+	}
+	abs, err := filepath.Abs(project)
+	if err != nil {
+		return err
+	}
+	switch t.Kind {
+	case "", queue.KindAgent:
+		t.Kind = queue.KindAgent
+		root, err := queue.GitRoot(abs)
+		if err != nil {
+			return fmt.Errorf("agent tasks need a git repository: %w", err)
+		}
+		abs = root
+	case queue.KindChat:
+	case queue.KindCommand:
+		if len(t.Command) == 0 {
+			return errors.New("command tasks need the command after --")
+		}
+		if prompt == "" {
+			prompt = strings.Join(t.Command, " ")
+		}
+	default:
+		return fmt.Errorf("unknown kind %q (agent, chat or command)", t.Kind)
+	}
+	if prompt == "" {
+		return errors.New("what should be done? give the task as an argument or on stdin")
+	}
+	t.Prompt, t.Project = prompt, abs
+	if t.Model == "" {
+		t.Model = queue.LoadProjectConfig(abs).Model
+	}
+	cfg, _ := config.Load()
+	for _, name := range append(compare, t.Model) {
+		if name != "" {
+			if _, ok := cfg.Spec(name); !ok && !strings.Contains(name, ":") {
+				return fmt.Errorf("unknown model %q (see %s)", name, config.Path())
+			}
+		}
+	}
+
+	if len(compare) > 0 {
+		group := queue.NewTaskID()
+		for _, m := range compare {
+			c := *t
+			c.ID, c.Model, c.Group, c.Assessed = "", strings.TrimSpace(m), group, true
+			c.Title = queue.TitleFrom(prompt) + " [" + c.Model + "]"
+			if err := queue.Add(&c); err != nil {
+				return err
+			}
+			ui.Say("queued %s on %s\n", c.ID, c.Model)
+		}
+		return nil
+	}
+	if err := queue.Add(t); err != nil {
+		return err
+	}
+	ui.Say("queued %s: %s\n", t.ID, t.Title)
+	if _, alive := worker.ReadWorkerState(); !alive {
+		ui.Say("%s\n", "note: no worker is running; start one with `machinefriends worker`")
+	}
+	return nil
+}
+
+func age(t time.Time) string {
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+func statusColor(s string) string {
+	switch s {
+	case queue.StatusRunning:
+		return ui.ColorCyan
+	case queue.StatusReview, queue.StatusDone:
+		return ui.ColorGreen
+	case queue.StatusFailed, queue.StatusBlocked:
+		return ui.ColorRed
+	case queue.StatusNeedsInput, queue.StatusSplit:
+		return ui.ColorYellow
+	}
+	return ui.ColorDim
+}
+
+// TaskLine is one row of the queue listing.
+func TaskLine(t *queue.Task) string {
+	model := t.Model
+	if a := t.LastAttempt(); a != nil {
+		model = a.Model
+	}
+	if model == "" {
+		model = "-"
+	}
+	detail := t.Note
+	if t.Status == queue.StatusRunning && t.Progress.Action != "" {
+		detail = fmt.Sprintf("turn %d · %s", t.Progress.Turn, t.Progress.Action)
+	}
+	if (t.Status == queue.StatusReview || t.Status == queue.StatusDone) && t.Result != "" {
+		detail = t.Result
+	}
+	cost := ""
+	if c := t.Cost(); c > 0 {
+		cost = llm.FormatUSD(c)
+	}
+	indent := ""
+	if t.Parent != "" {
+		indent = "↳ "
+	}
+	return fmt.Sprintf("%-16s %s%-11s%s %-13s %-9s %4s %7s  %s%s %s%s%s",
+		t.ID, statusColor(t.Status), t.Status, ui.ColorReset, ui.TruncRunes(model, 13), ui.TruncRunes(filepath.Base(t.Project), 9),
+		age(t.Created), cost, indent, ui.TruncRunes(t.Title, 40), ui.ColorDim, ui.TruncRunes(detail, 70), ui.ColorReset)
+}
+
+// VisibleTasks returns unfinished tasks and ones finished in the last day.
+func VisibleTasks(all bool) []*queue.Task {
+	tasks, _ := queue.ListTasks()
+	var out []*queue.Task
+	for _, t := range tasks {
+		if all || !t.Finished() || time.Since(t.Updated) < 24*time.Hour {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func Queue(args []string) error {
+	all := len(args) > 0 && args[0] == "--all"
+	tasks := VisibleTasks(all)
+	if len(tasks) == 0 {
+		ui.Say("%s\n", "the queue is empty")
+		return nil
+	}
+	ui.Say("%s%-16s %-11s %-13s %-9s %4s %7s  %s%s\n", ui.ColorDim, "ID", "STATUS", "MODEL", "PROJECT", "AGE", "COST", "TITLE / NOTE", ui.ColorReset)
+	for _, t := range tasks {
+		ui.Say("%s\n", TaskLine(t))
+	}
+	return nil
+}
+
+func Show(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: machinefriends show ID [--log]")
+	}
+	t, err := queue.Find(args[0])
+	if err != nil {
+		return err
+	}
+	ui.Say("%s", describeTask(t))
+	if len(args) > 1 && args[1] == "--log" {
+		data, _ := os.ReadFile(queue.TaskLog(t.ID))
+		ui.Say("\n%s── log ──%s\n%s", ui.ColorDim, ui.ColorReset, data)
+	} else if data, err := os.ReadFile(queue.TaskLog(t.ID)); err == nil {
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		ui.Say("\n%s── last lines of the log (show %s --log for all) ──%s\n%s\n", ui.ColorDim, t.ID, ui.ColorReset,
+			strings.Join(lines[max(0, len(lines)-15):], "\n"))
+	}
+	return nil
+}
+
+// describeTask is the full text view of a task, used by `show` and /task.
+func describeTask(t *queue.Task) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s%s%s  %s%s%s\n", ui.ColorBold, t.Title, ui.ColorReset, statusColor(t.Status), t.Status, ui.ColorReset)
+	fmt.Fprintf(&b, "  id %s · %s · project %s · priority %d\n", t.ID, t.Kind, t.Project, t.Priority)
+	if t.Note != "" {
+		fmt.Fprintf(&b, "  note: %s\n", t.Note)
+	}
+	if t.MinStrength > 0 || t.Model != "" || t.Cloud != "" {
+		fmt.Fprintf(&b, "  needs strength %d · model %q · cloud %q\n", t.MinStrength, t.Model, t.Cloud)
+	}
+	if t.Parent != "" {
+		fmt.Fprintf(&b, "  part of %s\n", t.Parent)
+	}
+	if t.After != "" {
+		fmt.Fprintf(&b, "  builds on %s\n", t.After)
+	}
+	if len(t.Children) > 0 {
+		fmt.Fprintf(&b, "  parts: %s\n", strings.Join(t.Children, ", "))
+	}
+	fmt.Fprintf(&b, "\n%s\n", tools.Indent(t.Prompt, "  "))
+	if len(t.Attempts) > 0 {
+		b.WriteString("\n  attempts:\n")
+		for i, a := range t.Attempts {
+			dur := ""
+			if !a.Ended.IsZero() {
+				dur = a.Ended.Sub(a.Started).Round(time.Second).String()
+			}
+			fmt.Fprintf(&b, "  %d. %-13s %-9s %6s %6d in %6d out %s  %s\n", i+1, a.Model, a.Outcome, dur, a.InTok, a.OutTok,
+				llm.FormatUSD(a.Cost), ui.TruncRunes(a.Summary, 80))
+		}
+	}
+	if t.Result != "" {
+		fmt.Fprintf(&b, "\n  result:\n%s\n", tools.Indent(t.Result, "    "))
+	}
+	if t.Branch != "" && t.Base != "" {
+		if out, err := tools.RunGit(t.Project, "diff", "--stat", t.Base+".."+t.Branch); err == nil && strings.TrimSpace(out) != "" {
+			fmt.Fprintf(&b, "\n  branch %s:\n%s", t.Branch, tools.Indent(out, "    "))
+			fmt.Fprintf(&b, "  see the diff: git -C %s diff %s..%s\n", t.Project, short(t.Base), t.Branch)
+		}
+	}
+	return b.String()
+}
+
+func short(sha string) string {
+	if len(sha) > 10 {
+		return sha[:10]
+	}
+	return sha
+}
+
+func Cancel(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: machinefriends cancel ID")
+	}
+	t, err := queue.Find(args[0])
+	if err != nil {
+		return err
+	}
+	msg, err := cancelTask(t)
+	ui.Say("%s\n", msg)
+	return err
+}
+
+func cancelTask(t *queue.Task) (string, error) {
+	for _, c := range t.Children {
+		if ct, err := queue.Read(c); err == nil && !ct.Finished() {
+			cancelTask(ct)
+		}
+	}
+	cur, err := queue.Update(t.ID, func(t *queue.Task) error {
+		if t.Finished() {
+			return nil
+		}
+		// Control also stops a run the worker is just starting.
+		t.Control = "cancel"
+		if t.Status != queue.StatusRunning {
+			t.Status, t.Note = queue.StatusCancelled, "cancelled"
+		}
+		return nil
+	})
+	if cur != nil && cur.Status == queue.StatusRunning {
+		return "asked " + t.ID + " to stop (the worker stops it within a few seconds)", err
+	}
+	return "cancelled " + t.ID, err
+}
+
+func Retry(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: machinefriends retry ID [--stronger]")
+	}
+	t, err := queue.Find(args[0])
+	if err != nil {
+		return err
+	}
+	stronger, strength := false, 0
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--stronger":
+			stronger = true
+		case "--strength":
+			if i+1 >= len(args) {
+				return errors.New("--strength needs a number")
+			}
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n < 1 {
+				return errors.New("--strength needs a number from 1")
+			}
+			strength = n
+			i++
+		default:
+			return fmt.Errorf("unknown option %s", args[i])
+		}
+	}
+	t, err = retryTask(t, stronger)
+	if err == nil && strength > 0 {
+		t, err = queue.Update(t.ID, func(t *queue.Task) error { t.MinStrength, t.Assessed = strength, false; return nil })
+	}
+	if err == nil {
+		ui.Say("queued %s again (needs strength %d)\n", t.ID, max(1, t.MinStrength))
+	}
+	return err
+}
+
+func retryTask(t *queue.Task, stronger bool) (*queue.Task, error) {
+	return queue.Update(t.ID, func(t *queue.Task) error {
+		if t.Status == queue.StatusRunning || t.Status == queue.StatusSplit {
+			return fmt.Errorf("it is %s; cancel it first", t.Status)
+		}
+		t.Status, t.Note, t.Control = queue.StatusQueued, "retry requested", ""
+		if stronger {
+			t.MinStrength = max(t.MinStrength, strongestWorked(t)+1)
+			t.Assessed = false
+		}
+		return nil
+	})
+}
+
+// strongestWorked is the strength of the strongest model that actually
+// worked on the task (attempts that failed to start don't count).
+func strongestWorked(t *queue.Task) int {
+	cfg, _ := config.Load()
+	s := 1
+	for _, a := range t.Attempts {
+		switch a.Outcome {
+		case "review", "done", "stuck", "escalate", "timeout", "paused":
+			if spec, ok := cfg.Spec(a.Model); ok {
+				s = max(s, spec.Strength)
+			}
+		}
+	}
+	return s
+}
+
+func Answer(args []string) error {
+	if len(args) < 2 {
+		return errors.New(`usage: machinefriends answer ID "your answer"`)
+	}
+	t, err := queue.Find(args[0])
+	if err != nil {
+		return err
+	}
+	answer := strings.Join(args[1:], " ")
+	_, err = queue.Update(t.ID, func(t *queue.Task) error {
+		if t.Status != queue.StatusNeedsInput {
+			return fmt.Errorf("task %s has no open question (it is %s)", t.ID, t.Status)
+		}
+		t.Prompt += "\n\nQuestion: " + t.Note + "\nAnswer: " + answer
+		t.Status, t.Note, t.Assessed = queue.StatusQueued, "answered", false
+		return nil
+	})
+	if err == nil {
+		ui.Say("queued %s again with your answer\n", t.ID)
+	}
+	return err
+}
+
+// Apply puts a reviewed task's changes into the project's working tree
+// as uncommitted changes, so the person reviews and commits them.
+func Apply(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: machinefriends apply ID")
+	}
+	t, err := queue.Find(args[0])
+	if err != nil {
+		return err
+	}
+	if t.Status != queue.StatusReview || t.Branch == "" {
+		return fmt.Errorf("task %s has no changes to apply (status %s)", t.ID, t.Status)
+	}
+	base := t.Base
+	if base == "" { // a split task: apply from the first part's base
+		for _, id := range t.Children {
+			if c, err := queue.Read(id); err == nil && c.Base != "" {
+				base = c.Base
+				break
+			}
+		}
+	}
+	diff, err := tools.RunGit(t.Project, "diff", "--binary", base+".."+t.Branch)
+	if err != nil {
+		return err
+	}
+	cmd := tools.GitApply(t.Project, diff)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git apply failed (your working tree may have conflicting changes): %s", strings.TrimSpace(string(out)))
+	}
+	queue.Update(t.ID, func(t *queue.Task) error {
+		t.Status, t.Note = queue.StatusDone, "applied to the working tree"
+		return nil
+	})
+	ui.Say("applied %s to %s as uncommitted changes; review with git diff, then commit\n", t.ID, t.Project)
+	return nil
+}
+
+func Discard(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: machinefriends discard ID")
+	}
+	t, err := queue.Find(args[0])
+	if err != nil {
+		return err
+	}
+	if _, err := queue.Update(t.ID, func(t *queue.Task) error {
+		if t.Status == queue.StatusRunning {
+			return errors.New("it is running; cancel it first")
+		}
+		t.Status, t.Note, t.Control = queue.StatusCancelled, "discarded", "cancel"
+		return nil
+	}); err != nil {
+		return err
+	}
+	worker.RemoveWorktree(t)
+	if t.Branch != "" {
+		if _, err := tools.RunGit(t.Project, "rev-parse", "--verify", "--quiet", t.Branch); err == nil {
+			if _, err := tools.RunGit(t.Project, "branch", "-D", t.Branch); err != nil {
+				return fmt.Errorf("task discarded, but its branch is still there: %w", err)
+			}
+		}
+	}
+	ui.Say("discarded %s\n", t.ID)
+	return nil
+}
+
+func Status(args []string) error {
+	ui.Say("%s", statusText())
+	return nil
+}
+
+// statusText is the at-a-glance view of the worker, machine, budget and queue.
+func statusText() string {
+	var b strings.Builder
+	cfg, _ := config.Load()
+	st, alive := worker.ReadWorkerState()
+	if alive {
+		fmt.Fprintf(&b, "worker: %srunning%s (pid %d, since %s), %d task(s) in progress\n", ui.ColorGreen, ui.ColorReset, st.PID, st.Started.Format("15:04"), len(st.Running))
+	} else {
+		fmt.Fprintf(&b, "worker: %snot running%s — start it with `machinefriends worker`\n", ui.ColorYellow, ui.ColorReset)
+	}
+	m := worker.SampleMachine(cfg.Busy)
+	color := ui.ColorGreen
+	if m.Busy {
+		color = ui.ColorYellow
+	}
+	fmt.Fprintf(&b, "machine: %s%s%s\n", color, m, ui.ColorReset)
+	fmt.Fprintf(&b, "cloud budget: %s of %s spent today\n", llm.FormatUSD(llm.SpentToday()), llm.FormatUSD(cfg.Bedrock.DailyBudgetUSD))
+	counts := map[string]int{}
+	tasks, _ := queue.ListTasks()
+	for _, t := range tasks {
+		counts[t.Status]++
+	}
+	var parts []string
+	for _, s := range []string{queue.StatusRunning, queue.StatusQueued, queue.StatusNeedsInput, queue.StatusReview, queue.StatusSplit, queue.StatusBlocked, queue.StatusFailed} {
+		if counts[s] > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", counts[s], s))
+		}
+	}
+	if len(parts) == 0 {
+		parts = []string{"empty"}
+	}
+	fmt.Fprintf(&b, "queue: %s\n", strings.Join(parts, ", "))
+	for _, o := range cfg.Standing {
+		state := "off"
+		if o.Enabled {
+			state = fmt.Sprintf("every %.0f min", o.IntervalMinutes)
+		}
+		fmt.Fprintf(&b, "standing order %s: %s (%s)\n", o.Name, state, o.Project)
+	}
+	return b.String()
+}
+
+func Spend(args []string) error {
+	today, byModel := llm.SpendSince(llm.StartOfDay())
+	week, _ := llm.SpendSince(llm.StartOfDay().AddDate(0, 0, -6))
+	cfg, _ := config.Load()
+	ui.Say("today: %s of %s budget · last 7 days: %s\n", llm.FormatUSD(today), llm.FormatUSD(cfg.Bedrock.DailyBudgetUSD), llm.FormatUSD(week))
+	for m, c := range byModel {
+		est := ""
+		if cfg.Price(m).Estimate {
+			est = " (price is an estimate)"
+		}
+		ui.Say("  %-46s %s%s\n", m, llm.FormatUSD(c), est)
+	}
+	return nil
+}
+
+func cliWorker(args []string) error {
+	once := len(args) > 0 && args[0] == "--once"
+	return worker.RunWorker(once)
+}
+
+func cliRunTask(args []string) error {
+	if len(args) != 3 || args[1] != "--model" {
+		return errors.New("usage: machinefriends run-task ID --model NAME (started by the worker)")
+	}
+	return worker.RunTask(args[0], args[2])
+}
