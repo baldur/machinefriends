@@ -1,0 +1,65 @@
+package repl
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/baldur/machinefriends/internal/agent"
+	"github.com/baldur/machinefriends/internal/cli"
+	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/session"
+	"github.com/baldur/machinefriends/internal/ui"
+)
+
+const guideSlot = "guide"
+
+const guideOverview = `MachineFriends is a workbench for local models (Ollama) and cloud models (Amazon Bedrock, names starting "bedrock:"). It has two halves.
+
+The REPL (started with ` + "`machinefriends`" + `, this program) is for talking to models. A session has slots; each slot is a model with its own settings (sampling options, context size, system prompt), mode and conversation. A message goes to the target slots (/use) or to the slots named with @name / @all at its start, and replies appear side by side. Modes: chat (just talks; good for comparing models or settings), guide (you: answers questions about MachineFriends and can read files) and agent (a message becomes a task on the worklist, pinned to the slot's model). The REPL itself never changes files. /share on gives all slots one shared transcript. The session is saved in .mf/session.json; --resume restores it. In the full-screen view ctrl-w shows the worklist, esc the console, ctrl-c cancels.
+
+The worklist is a queue of tasks from any project on the Mac, run by a background worker (` + "`machinefriends worker`" + `, often started at login by a LaunchAgent). Before a task starts, the model assesses it and may accept, split it into parts, escalate to a stronger model, or ask a question (status needs-input; reply with /answer). Agent tasks run in a git worktree on branch mf/<id> and count as done only when the project's checks pass (go test ./..., or "test" in .machinefriends.json); finished work waits in review for /apply (copies the change into the working tree, uncommitted) or /discard. Local models run only when the Mac is free (no heavy apps like video editors, no keyboard/mouse use for a few minutes, on power, no memory pressure); running local tasks pause when it gets busy. Waiting work overflows to the cloud when the queue is deep or a task has waited long, within a daily budget. Models have a strength 1-5; escalation moves a task to a stronger model. Projects can forbid the cloud ("cloud": "never" in .machinefriends.json) and allow extra commands ("exec"). Standing orders in the config queue recurring work (e.g. nightshift).`
+
+// guideInfo is the reference a guide slot gets with every message: what
+// MachineFriends is, its commands, the current state and the config.
+func guideInfo(s *session.Session) string {
+	var b strings.Builder
+	b.WriteString(guideOverview + "\n\n")
+	b.WriteString("## REPL commands\n" + ui.StripANSI(commandHelp()) + "\n")
+	b.WriteString("## Command line\n" + cli.QueueHelp + "\n")
+	b.WriteString("## Slot settings (/set NAME=VALUE; /params shows values and model defaults)\n")
+	b.WriteString("- model, ctx (context window, e.g. 32k), mode (chat, guide, agent)\n")
+	for _, p := range agent.KnownParams {
+		fmt.Fprintf(&b, "- %s: %s\n", p.Name, p.Help)
+	}
+	b.WriteString("\n## Slots in this session\n")
+	for _, a := range s.Slots {
+		fmt.Fprintf(&b, "- %s\n", ui.StripANSI(agent.Header(a)))
+	}
+	b.WriteString("\n## Current state (machinefriends status)\n" + ui.StripANSI(cli.StatusText()) + "\n")
+	if cfg, err := config.Load(); err == nil {
+		if data, err := json.MarshalIndent(cfg, "", " "); err == nil {
+			b.WriteString("## Config (" + config.Path() + ")\n```json\n" + string(data) + "\n```\n")
+		}
+	}
+	return b.String()
+}
+
+// ask sends a question to the guide slot, adding one (with the first slot's
+// model) if there is none.
+func ask(ctx context.Context, s *session.Session, question string) error {
+	if strings.TrimSpace(question) == "" {
+		errorf("usage: /ask QUESTION, e.g. /ask how do I compare two models?")
+		return nil
+	}
+	if s.Slot(guideSlot) == nil {
+		a, err := s.AddSlot(guideSlot, s.Slots[0].Model, s.Slots[0], nil)
+		if err != nil {
+			return err
+		}
+		a.Mode = "guide"
+		ui.Say("  added slot %s (%s, guide mode); /model or /rm %s to change it\n", guideSlot, a.Model, guideSlot)
+	}
+	return s.Send(ctx, "@"+guideSlot+" "+question)
+}

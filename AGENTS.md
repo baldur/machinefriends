@@ -26,11 +26,13 @@ Packages, lowest first (a package only imports the ones above it):
   orders), run-task (one attempt in a git worktree: assess, work, checks,
   commit), busy detection, model health
 - internal/session: slots, @targets, chat sends, shared transcript, queueing
-  agent-slot messages, save/load
+  agent-slot messages, guide mode (read-only tools, MachineFriends' docs),
+  save/load
 - internal/cli: subcommands (submit, queue, show, worker, ...)
-- internal/repl: flags and startup, slash commands, the side-by-side TUI
+- internal/repl: flags and startup, slash commands, the side-by-side TUI, the
+  guide's reference text and /ask
 - internal/testkit: test helpers (fake Ollama, capture UI, temp MF_HOME, git repo)
-- main.go: calls repl.Main
+- main.go: calls repl.Main; docs/docs.go embeds docs/*.md for the guide
 - docs/worklist.md: the queue; docs/nightshift.md and
   docs/paddlesnitch-setup.md: nightshift on MachineFriends
 

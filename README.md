@@ -10,6 +10,9 @@ It has two halves:
   speed are always visible.
   - Send the same message to several models, or to one model with different
     parameters, and compare the replies.
+  - `/ask how do I …?` adds a **guide** slot that knows how MachineFriends
+    works (commands, your config, the queue) and can read your project's
+    files to answer.
   - The REPL never changes your files. A message to a slot in agent mode
     becomes a worklist task instead.
 - **The worklist.** Any project on the machine can queue a task. A background
@@ -40,6 +43,7 @@ go build -o ~/.local/bin/machinefriends .
 machinefriends                       # the REPL, in a project directory
 #   /add b qwen3-coder:30b temp=0.2  add a slot
 #   @all explain this function       send to every slot
+#   /ask how does escalation work?   ask the built-in guide
 #   /help                            all commands
 
 machinefriends worker                # run the scheduler (or use a LaunchAgent)

@@ -65,11 +65,11 @@ func Main() {
 				i++
 			}
 		case "--mode":
-			if i+1 < len(args) && (args[i+1] == "chat" || args[i+1] == "agent") {
+			if i+1 < len(args) && agent.IsMode(args[i+1]) {
 				mode = args[i+1]
 				i++
 			} else {
-				fmt.Fprintln(os.Stderr, "--mode is chat or agent")
+				fmt.Fprintln(os.Stderr, "--mode is chat, guide or agent")
 				os.Exit(2)
 			}
 		case "--ctx":
@@ -100,6 +100,7 @@ func Main() {
 	first := agent.NewAgent(model, numCtx)
 	first.Mode = mode
 	sess := session.NewSession(first)
+	session.GuideInfo = func() string { return guideInfo(sess) }
 	go llm.FetchModelInfo(context.Background(), model)
 
 	if resume {
@@ -218,13 +219,14 @@ usage: machinefriends [flags] [message]
 
 Talk to one or more models side by side. Each slot is a model with its own
 settings and conversation; send a message to several slots to compare them.
-The REPL never changes your files: a slot in agent mode hands its message to
-the worklist as a task, which works in its own git worktree and waits for
-your review (/task, /apply).
+Slot modes: chat just talks; guide knows how MachineFriends works and can read
+your files (/ask QUESTION adds one); agent hands its message to the worklist
+as a task, which works in its own git worktree and waits for your review
+(/task, /apply). The REPL itself never changes your files.
 
 flags:
   -m, --model name     model for the first slot (default: qwen3-next:80b-a3b-instruct-q4_K_M)
-      --mode m         first slot's mode: chat (default) or agent
+      --mode m         first slot's mode: chat (default), guide or agent
       --ctx n          context window in tokens (default: 32768)
       --plain          line-mode REPL instead of the full-screen interface
       --resume         restore the last session's slots and conversations
@@ -245,6 +247,7 @@ examples:
     /fork main hot temp=1.2
     @main @hot write a haiku about goroutines
   machinefriends "what does a context window of 32k mean in practice?"
+  machinefriends --mode guide "how do standing orders work?"
   machinefriends submit "add a --verbose flag to main.go"
   machinefriends --resume
 `)

@@ -109,8 +109,8 @@ func ApplySettings(a *Agent, settings []Setting) error {
 			}
 			a.NumCtx = n
 		case "mode":
-			if s.Value != "chat" && s.Value != "agent" {
-				return fmt.Errorf("mode is chat or agent, got %q", s.Value)
+			if !IsMode(s.Value) {
+				return fmt.Errorf("mode is chat, guide or agent, got %q", s.Value)
 			}
 			a.Mode = s.Value
 		default:
@@ -190,3 +190,8 @@ func optionsFor(a *Agent) map[string]any {
 func Header(a *Agent) string {
 	return fmt.Sprintf("%s · %s · %s · %s", a.Name, a.Model, a.Mode, ui.StripANSI(ParamLine(a)))
 }
+
+// IsMode reports whether m is a slot mode: chat (just talk), guide (answers
+// questions about MachineFriends, can read files) or agent (messages become
+// worklist tasks).
+func IsMode(m string) bool { return m == "chat" || m == "guide" || m == "agent" }

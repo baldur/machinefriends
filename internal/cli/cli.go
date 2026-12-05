@@ -533,12 +533,12 @@ func Discard(args []string) error {
 }
 
 func Status(args []string) error {
-	ui.Say("%s", statusText())
+	ui.Say("%s", StatusText())
 	return nil
 }
 
-// statusText is the at-a-glance view of the worker, machine, budget and queue.
-func statusText() string {
+// StatusText is the at-a-glance view of the worker, machine, budget and queue.
+func StatusText() string {
 	var b strings.Builder
 	cfg, _ := config.Load()
 	st, alive := worker.ReadWorkerState()

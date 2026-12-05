@@ -5,7 +5,8 @@ MachineFriends has two halves:
 - **The REPL** (`machinefriends`): you talk to one or more models side by side,
   with their settings and context use visible. That's for poking at models; it
   never changes your files. A message to a slot in agent mode is queued as a
-  task (pinned to that slot's model) instead.
+  task (pinned to that slot's model) instead, and `/ask` answers questions
+  about all of this (including this page).
 - **The worklist**: any project on this Mac can hand MachineFriends a task. A
   background **worker** decides when and where each task runs: on a local model
   when the Mac is free, on a cloud model (Amazon Bedrock) when it isn't and the

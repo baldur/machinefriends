@@ -47,3 +47,30 @@ func newTestSession(t *testing.T) (*session.Session, *testkit.FakeOllama, *testk
 	first.Mode = "chat"
 	return session.NewSession(first), f, c
 }
+
+func TestAskAddsAGuideThatKnowsTheCommands(t *testing.T) {
+	sess, f, c := newTestSession(t)
+	t.Setenv("MF_HOME", t.TempDir())
+	session.GuideInfo = func() string { return guideInfo(sess) }
+	t.Cleanup(func() { session.GuideInfo = func() string { return "" } })
+	if _, err := dispatch(context.Background(), sess, "/ask how do I compare two models?"); err != nil {
+		t.Fatal(err)
+	}
+	g := sess.Slot("guide")
+	if g == nil || g.Mode != "guide" || g.Model != "model-a" {
+		t.Fatalf("want a guide slot on the first slot's model, got %+v", g)
+	}
+	reqs := f.RequestsFor("model-a")
+	if len(reqs) != 1 {
+		t.Fatalf("only the guide should be asked, got %d calls", len(reqs))
+	}
+	system := reqs[0]["messages"].([]any)[0].(map[string]any)["content"].(string)
+	for _, want := range []string{"/submit", "/fork SLOT NAME", "temperature", "daily_budget_usd", "guide · model-a"} {
+		if !strings.Contains(system, want) {
+			t.Errorf("guide reference should mention %q", want)
+		}
+	}
+	if !strings.Contains(c.Reply("guide"), "reply from model-a") {
+		t.Error("the answer should show in the guide's column")
+	}
+}

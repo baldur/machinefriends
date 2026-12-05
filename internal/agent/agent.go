@@ -183,8 +183,8 @@ func (a *Agent) Run(ctx context.Context, instruction string) error {
 	if instruction != "" {
 		a.Add(llm.Message{Role: "user", Content: instruction})
 	}
-	idle := 0                    // replies in a row without tools (unattended)
-	lastReply, repeats := "", 0  // loop detection
+	idle := 0                   // replies in a row without tools (unattended)
+	lastReply, repeats := "", 0 // loop detection
 
 	for turn := 0; turn < a.MaxTurns; turn++ {
 		if ctx.Err() != nil {

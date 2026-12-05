@@ -205,7 +205,11 @@ func (s *Session) Send(ctx context.Context, line string) error {
 		go func(i int, a *agent.Agent) {
 			defer wg.Done()
 			ui.Current.SlotBegin(a.Name, agent.Header(a), text)
-			replies[i], errs[i] = s.chatTurn(ctx, a, text)
+			if a.Mode == "guide" {
+				replies[i], errs[i] = s.guideTurn(ctx, a, text)
+			} else {
+				replies[i], errs[i] = s.chatTurn(ctx, a, text)
+			}
 			ui.Current.SlotEnd(a.Name, endSummary(a.LastStats, errs[i]))
 		}(i, a)
 	}

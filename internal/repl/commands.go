@@ -36,7 +36,8 @@ func init() {
 		"use":     {"/use SLOT.. | all", "set which slots get messages without @names", cmdUse},
 		"set":     {"/set [SLOT|all] k=v..", "change settings (temp, top_p, top_k, seed, ctx, model, mode...)", cmdSet},
 		"unset":   {"/unset [SLOT|all] KEY..", "go back to the model's default for a setting", cmdUnset},
-		"mode":    {"/mode [SLOT] chat|agent", "chat, or agent: messages become worklist tasks (own worktree, for review)", cmdMode},
+		"mode":    {"/mode [SLOT] chat|guide|agent", "chat; guide: knows MachineFriends, reads files; agent: messages become worklist tasks", cmdMode},
+		"ask":     {"/ask QUESTION", "ask the guide how MachineFriends works (adds a guide slot)", nil},
 		"system":  {"/system SLOT [TEXT|off]", "show or set a chat slot's system prompt", cmdSystem},
 		"model":   {"/model [NAME]", "show or switch the model of the target slots", cmdModel},
 		"params":  {"/params [SLOT]", "every setting: your value, the model default, what it does", cmdParams},
@@ -139,6 +140,9 @@ func dispatch(ctx context.Context, s *session.Session, line string) (quit bool, 
 	if !ok {
 		ui.Say("  unknown command /%s (try /help)\n", name)
 		return false, nil
+	}
+	if name == "ask" {
+		return false, ask(ctx, s, strings.Join(fields[1:], " "))
 	}
 	quit = c.run(s, fields[1:])
 	if name != "exit" && name != "help" {
@@ -311,10 +315,9 @@ func cmdUnset(s *session.Session, args []string) bool {
 }
 
 func cmdMode(s *session.Session, args []string) bool {
-	isMode := func(arg string) bool { return arg == "chat" || arg == "agent" }
-	slots, rest, err := slotArgs(s, args, isMode)
+	slots, rest, err := slotArgs(s, args, agent.IsMode)
 	if err != nil || len(rest) != 1 {
-		errorf("usage: /mode [SLOT] chat|agent")
+		errorf("usage: /mode [SLOT] chat|guide|agent")
 		return false
 	}
 	for _, a := range slots {
