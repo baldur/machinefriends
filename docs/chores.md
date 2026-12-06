@@ -37,10 +37,16 @@ The next tick of the standing order collects the finished task. The gather
 command never waits for its own task: the worker runs one local task at a
 time, so a command that waited would hold the slot its task needs.
 
+When every action in the vocabulary is harmless and reversible (adding a
+label), the chore can apply results itself on the next tick and let the
+person's own tool be the review: the Gmail chore labels mail, and what you
+then do in Gmail is the feedback. Otherwise results wait for `apply`.
+
 ## Rules every chore follows
 
 - **Propose first.** Results wait for you (`review`, then `apply` or
-  `discard`). Those decisions are what `machinefriends calibration` measures.
+  `discard`), or, for labels only, you judge them where you already work.
+  Those decisions are what `machinefriends calibration` measures.
   Only once a confidence level has a record of being approved should a chore
   apply on its own above it.
 - **Only reversible actions run unattended**: label, archive, move. Keep an
@@ -65,5 +71,9 @@ with `"at": "05:00"`, and like every task only when the machine is free.
 
 ## Chores so far
 
-- `~/Documents/Code/chores/gmail`: label and archive inbox mail (IMAP with an
-  app password from the keychain; MF/ labels; review, apply, undo).
+- `~/Documents/Code/chores/gmail`: labels inbox mail (MF/ category plus
+  Probably-trash, Can-archive or Review) and learns from what you do in
+  Gmail: deletes, archives, relabels and removed suggestions become sender
+  history in each email and corrections in the instructions; settled batches
+  are marked good or bad for calibration. It never deletes, archives or
+  moves anything; `chore.py undo` takes its labels off.
