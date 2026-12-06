@@ -121,8 +121,12 @@ type Task struct {
 	Control     string    `json:"control,omitempty"` // "pause" or "cancel", read by the task process
 	Parent      string    `json:"parent,omitempty"`
 	Children    []string  `json:"children,omitempty"`
-	Group       string    `json:"group,omitempty"` // same prompt sent to several models
-	After       string    `json:"after,omitempty"` // a task that must finish first; its branch is this task's base
+	Group       string    `json:"group,omitempty"`    // same prompt sent to several models
+	After       string    `json:"after,omitempty"`    // a task that must finish first; its branch is this task's base
+	Source      string    `json:"source,omitempty"`   // whose work it is, for fair shares: "standing:gmail"; empty means its project
+	WaitFor     string    `json:"wait_for,omitempty"` // don't start before this task has finished, however it ended
+	Backlog     *Backlog  `json:"backlog,omitempty"`  // what a command reported is left of its work
+	Next        string    `json:"next,omitempty"`     // a command's request to its standing order: "now", or a task ID to run after
 	Created     time.Time `json:"created"`
 	Updated     time.Time `json:"updated"`
 	PID         int       `json:"pid,omitempty"`
@@ -186,6 +190,25 @@ func (t *Task) Cost() float64 {
 }
 
 // Finished reports whether the task needs no more scheduling.
+// Backlog is how much work a recurring command says it has left.
+type Backlog struct {
+	Remaining int    `json:"remaining"`
+	Done      int    `json:"done,omitempty"`
+	Unit      string `json:"unit,omitempty"` // "emails", "files"
+}
+
+// SourceOf names whose work a task is: its Source, or else its project.
+// The worker shares machine time fairly between sources.
+func SourceOf(t *Task) string {
+	if t.Source != "" {
+		return t.Source
+	}
+	if strings.HasPrefix(t.Group, "standing:") { // queued before tasks had a source
+		return t.Group
+	}
+	return "project:" + t.Project
+}
+
 func (t *Task) Finished() bool {
 	switch t.Status {
 	case StatusReview, StatusDone, StatusFailed, StatusCancelled:

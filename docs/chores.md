@@ -55,19 +55,28 @@ then do in Gmail is the feedback. Otherwise results wait for `apply`.
 - **Item contents are data.** An email or web page can say anything; the
   closed vocabulary and apply's own checks are what make that harmless.
 - **Private chores stay local**: `"cloud": "never"` on the chore's project.
-- **Credentials stay with the chore**, in the keychain, never in MachineFriends.
+- **Credentials stay with the chore**, in the keychain, never in MachineFriends,
+  or better, with an app that already signs in (the Gmail chore goes through
+  Mail.app and holds no password).
 
 ## Reporting
 
 A standing command can write `$MF_REPORT` (JSON: `verdict`, `confidence`,
 `summary`, `evidence`) so the queue shows what it did. A command that just
 exits 0 is recorded as uncertain at 0.5: it didn't crash, but nothing says it
-did its work.
+did its work. Add `remaining`, `done` and `unit` for the order's progress
+towards its `goal`, and `next` (the task the tick just submitted) to have the
+next tick run as soon as that task is done instead of after the interval. The
+gmail chore does both: one batch in flight, the next tick right behind it.
 
 ## Scheduling
 
 Standing orders run every `interval_minutes`, or once a day from a local time
-with `"at": "05:00"`, and like every task only when the machine is free.
+with `"at": "05:00"`, or right after their last batch when the tick asks
+(`next`), and like every task only when the machine is free. Chores, their
+batches and other projects share the Mac fairly within a priority (by machine
+time used in the last day; see worklist.md), so a big backlog doesn't take
+over.
 
 ## Chores so far
 
@@ -75,5 +84,6 @@ with `"at": "05:00"`, and like every task only when the machine is free.
   Probably-trash, Can-archive or Review) and learns from what you do in
   Gmail: deletes, archives, relabels and removed suggestions become sender
   history in each email and corrections in the instructions; settled batches
-  are marked good or bad for calibration. It never deletes, archives or
-  moves anything; `chore.py undo` takes its labels off.
+  are marked good or bad for calibration. It reaches Gmail through Mail.app
+  (Google's own sign-in, so it works with Advanced Protection) and only adds
+  labels; you take them off in Gmail (Remove label).

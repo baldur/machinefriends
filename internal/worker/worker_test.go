@@ -552,3 +552,85 @@ func TestCommandsReportTheirOwnVerdict(t *testing.T) {
 		t.Errorf("a rejected report fails the task: %s %q", bad.Status, bad.Note)
 	}
 }
+
+func TestFairShareWithinAPriority(t *testing.T) {
+	now := time.Now()
+	ran := func(src string, d time.Duration) *queue.Task {
+		return &queue.Task{Source: src, Status: queue.StatusDone, Attempts: []queue.Attempt{
+			{Model: "command", Started: now.Add(-d - time.Minute), Ended: now.Add(-time.Minute)}}}
+	}
+	cfg := config.Config{}
+	used := MachineTime(cfg, []*queue.Task{ran("standing:nightshift", 50*time.Minute), ran("standing:gmail", 5*time.Minute),
+		{Source: "standing:gmail", Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-48 * time.Hour), Ended: now.Add(-47 * time.Hour)}}}}, now.Add(-24*time.Hour), now)
+	if used["standing:nightshift"] != 50*time.Minute || used["standing:gmail"] != 5*time.Minute {
+		t.Fatalf("only the last day counts: %v", used)
+	}
+	night := &queue.Task{ID: "n", Source: "standing:nightshift", Priority: -5, Created: now.Add(-time.Hour)}
+	mail := &queue.Task{ID: "g", Source: "standing:gmail", Priority: -5, Created: now}
+	mine := &queue.Task{ID: "m", Project: "/p", Priority: 0, Created: now}
+	fresh := &queue.Task{ID: "s", Source: "standing:s3", Priority: -5, Created: now}
+	w := []*queue.Task{night, mail, mine, fresh}
+	orderWaiting(w, used, nil)
+	if got := w[0].ID + w[1].ID + w[2].ID + w[3].ID; got != "msgn" {
+		t.Errorf("priority first, then the source with the least machine time: %s", got)
+	}
+	w = []*queue.Task{night, mail}
+	orderWaiting(w, used, map[string]float64{"standing:nightshift": 20})
+	if w[0].ID != "n" {
+		t.Error("a larger share earns more of the time")
+	}
+}
+
+func TestStandingOrdersChainOnRequest(t *testing.T) {
+	cfg := testkit.Home(t)
+	cfg.Standing = []config.StandingOrder{{Name: "gmail", Project: t.TempDir(), Command: []string{"true"}, IntervalMinutes: 30, Priority: -5, Enabled: true}}
+	w := &Worker{Running: map[string]*RunningTask{}, Used: map[string]bool{}}
+	w.enqueueStanding(cfg, nil)
+	tasks, _ := queue.List()
+	tick := tasks[0]
+	if tick.Source != "standing:gmail" {
+		t.Errorf("a tick's source is its order: %q", tick.Source)
+	}
+	batch := &queue.Task{Title: "sort 60 emails", Project: tick.Project, Kind: queue.KindData, Source: tick.Source, Priority: -5}
+	queue.Add(batch)
+	queue.Update(tick.ID, func(t *queue.Task) error { t.Status, t.Next = queue.StatusDone, batch.ID; return nil })
+	tasks, _ = queue.List()
+	if n := w.enqueueStanding(cfg, tasks); n != 1 {
+		t.Fatal("a tick that names its batch gets the next tick queued without waiting 30 minutes")
+	}
+	tasks, _ = queue.List()
+	byID := map[string]*queue.Task{}
+	var next *queue.Task
+	for _, x := range tasks {
+		byID[x.ID] = x
+		if x.Group == "standing:gmail" && x.ID != tick.ID {
+			next = x
+		}
+	}
+	if next.WaitFor != batch.ID || waitingOn(next, byID) == "" {
+		t.Fatalf("the next tick waits for the batch: %+v", next)
+	}
+	byID[batch.ID].Status = queue.StatusFailed
+	if waitingOn(next, byID) != "" {
+		t.Error("any end releases it, failure too: the tick deals with that")
+	}
+	// A failed tick falls back to its interval.
+	queue.Update(next.ID, func(t *queue.Task) error { t.Status, t.Next = queue.StatusFailed, "now"; return nil })
+	tasks, _ = queue.List()
+	if n := w.enqueueStanding(cfg, tasks); n != 0 {
+		t.Error("only a tick that went well chains")
+	}
+}
+
+func TestCommandsReportBacklogAndPassTheirSourceOn(t *testing.T) {
+	dir := t.TempDir()
+	script := `printf '{"verdict":"accepted","confidence":0.9,"summary":"%s %s","remaining":38000,"done":2000,"unit":"emails","next":"now"}' "$MF_SOURCE" "$MF_PRIORITY" > "$MF_REPORT"`
+	got, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "tick", Source: "standing:gmail", Priority: -5,
+		Command: []string{"sh", "-c", script}}, "unused")
+	if got.Result != "standing:gmail -5" {
+		t.Errorf("the command sees its source and priority: %q", got.Result)
+	}
+	if got.Backlog == nil || got.Backlog.Remaining != 38000 || got.Backlog.Done != 2000 || got.Backlog.Unit != "emails" || got.Next != "now" {
+		t.Errorf("backlog and next are recorded: %+v %q", got.Backlog, got.Next)
+	}
+}

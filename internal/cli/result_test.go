@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/testkit"
 )
@@ -200,5 +201,23 @@ func TestApplyHandsDataResultsToTheProject(t *testing.T) {
 	queue.Add(other)
 	if err := Apply([]string{other.ID}); err == nil || !strings.Contains(err.Error(), "no \"apply\" command") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestStandingTextShowsGoalsAndShares(t *testing.T) {
+	cfg := testkit.Home(t)
+	now := time.Now()
+	cfg.Standing = []config.StandingOrder{{Name: "gmail", Project: "/x", IntervalMinutes: 30, Enabled: true, Goal: "sort the whole inbox"}}
+	tasks := []*queue.Task{
+		{Group: "standing:gmail", Source: "standing:gmail", Status: queue.StatusDone, Updated: now.Add(-time.Hour), Result: "submitted 60 emails",
+			Backlog: &queue.Backlog{Remaining: 30000, Done: 10000, Unit: "emails"},
+			Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-3 * time.Hour), Ended: now.Add(-2 * time.Hour)}}},
+		{Project: "/p/app", Status: queue.StatusDone, Updated: now, Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-time.Hour), Ended: now}}},
+	}
+	got := standingText(cfg, tasks, now)
+	for _, want := range []string{"sort the whole inbox: 30000 emails left (25% done)", "submitted 60 emails", "gmail 1h0m0s (50%)", "app 1h0m0s (50%)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
 	}
 }

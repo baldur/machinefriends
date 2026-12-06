@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -100,6 +101,7 @@ func Submit(args []string) error {
 		"--input": true, "--schema": true}
 	var inputs []string
 	wait, asJSON, timeout := false, false, time.Duration(0)
+	priorityGiven := false
 	for i := 0; i < len(args); i++ {
 		if needsValue[args[i]] && i+1 >= len(args) {
 			return fmt.Errorf("%s needs a value", args[i])
@@ -118,7 +120,7 @@ func Submit(args []string) error {
 			if err != nil {
 				return errors.New("--priority needs a number")
 			}
-			t.Priority = n
+			t.Priority, priorityGiven = n, true
 		case "--local-only":
 			t.Cloud = "never"
 		case "--cloud-ok":
@@ -171,6 +173,12 @@ func Submit(args []string) error {
 			}
 			words = append(words, args[i])
 		}
+	}
+	// Submitted from a running command (a chore's tick): the task is that
+	// command's work, with its priority and its share of machine time.
+	t.Source = os.Getenv("MF_SOURCE")
+	if p, err := strconv.Atoi(os.Getenv("MF_PRIORITY")); err == nil && !priorityGiven {
+		t.Priority = p
 	}
 	prompt := strings.Join(words, " ")
 	if prompt == "-" || (prompt == "" && len(t.Command) == 0 && !isatty.IsTerminal(os.Stdin.Fd())) {
@@ -794,6 +802,19 @@ func StatusText() string {
 		parts = []string{"empty"}
 	}
 	fmt.Fprintf(&b, "queue: %s\n", strings.Join(parts, ", "))
+	b.WriteString(standingText(cfg, tasks, time.Now()))
+	return b.String()
+}
+
+// standingText shows each standing order's goal and progress, how its last
+// run went, and who had the Mac's time over the last day.
+func standingText(cfg config.Config, tasks []*queue.Task, now time.Time) string {
+	var b strings.Builder
+	used := worker.MachineTime(cfg, tasks, now.Add(-24*time.Hour), now)
+	var total time.Duration
+	for _, d := range used {
+		total += d
+	}
 	for _, o := range cfg.Standing {
 		state := "off"
 		if o.Enabled {
@@ -803,6 +824,60 @@ func StatusText() string {
 			}
 		}
 		fmt.Fprintf(&b, "standing order %s: %s (%s)\n", o.Name, state, o.Project)
+		group := "standing:" + o.Name
+		var last, backlog *queue.Task
+		for _, t := range tasks {
+			if t.Group != group || !t.Finished() {
+				continue
+			}
+			if last == nil || t.Updated.After(last.Updated) {
+				last = t
+			}
+			if t.Backlog != nil && (backlog == nil || t.Updated.After(backlog.Updated)) {
+				backlog = t
+			}
+		}
+		if backlog != nil {
+			bl := backlog.Backlog
+			goal := o.Goal
+			if goal == "" {
+				goal = "backlog"
+			}
+			line := fmt.Sprintf("%s: %d %s left", goal, bl.Remaining, bl.Unit)
+			if bl.Remaining == 0 {
+				line = goal + ": reached"
+			}
+			if bl.Done > 0 && bl.Done+bl.Remaining > 0 {
+				line += fmt.Sprintf(" (%d%% done)", 100*bl.Done/(bl.Done+bl.Remaining))
+			}
+			fmt.Fprintf(&b, "  %s\n", line)
+		} else if o.Goal != "" {
+			fmt.Fprintf(&b, "  %s: no progress reported yet\n", o.Goal)
+		}
+		if last != nil {
+			what := last.Result
+			if what == "" {
+				what = last.Note
+			}
+			fmt.Fprintf(&b, "  last run %s: %s %s\n", last.Updated.Format("Jan 2 15:04"), last.Status, ui.TruncRunes(what, 90))
+		}
+	}
+	if total > 0 {
+		type share struct {
+			src string
+			d   time.Duration
+		}
+		var list []share
+		for s, d := range used {
+			list = append(list, share{s, d})
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].d > list[j].d })
+		var parts []string
+		for _, x := range list {
+			name := strings.TrimPrefix(strings.TrimPrefix(x.src, "standing:"), "project:")
+			parts = append(parts, fmt.Sprintf("%s %s (%d%%)", filepath.Base(name), x.d.Round(time.Minute), int(100*x.d/total)))
+		}
+		fmt.Fprintf(&b, "machine time, last 24 h: %s\n", strings.Join(parts, ", "))
 	}
 	return b.String()
 }

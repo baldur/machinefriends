@@ -162,6 +162,8 @@ type StandingOrder struct {
 	At              string   `json:"at,omitempty"` // "05:00": once a day from this local time (instead of the interval)
 	Priority        int      `json:"priority"`     // negative = after everything else
 	Enabled         bool     `json:"enabled"`
+	Goal            string   `json:"goal,omitempty"`  // what it's working towards, e.g. "sort the whole inbox"
+	Share           float64  `json:"share,omitempty"` // weight in the fair share of machine time (default 1)
 }
 
 // ExpandHome turns a leading ~ into the home folder.

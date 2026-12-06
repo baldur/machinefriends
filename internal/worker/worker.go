@@ -280,14 +280,14 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 				continue
 			}
 		}
+		if why := waitingOn(t, byID); why != "" {
+			w.SetNote(t, queue.StatusQueued, why)
+			continue
+		}
 		waiting = append(waiting, t)
 	}
-	sort.SliceStable(waiting, func(i, j int) bool {
-		if waiting[i].Priority != waiting[j].Priority {
-			return waiting[i].Priority > waiting[j].Priority
-		}
-		return waiting[i].Created.Before(waiting[j].Created)
-	})
+	now := time.Now()
+	orderWaiting(waiting, MachineTime(cfg, tasks, now.Add(-24*time.Hour), now), shares(cfg))
 
 	local, cloud := 0, 0
 	for _, rt := range w.Running {
@@ -564,6 +564,88 @@ func (w *Worker) Start(t *queue.Task, spec config.ModelSpec) error {
 
 // enqueueStanding queues a task for each standing order that is due: none
 // of its tasks is unfinished and the last one finished an interval ago.
+// waitingOn says why a task can't start yet because of its WaitFor task
+// (empty when it can). Any end counts, failure included: the waiting task
+// (a chore's next tick) deals with the outcome itself.
+func waitingOn(t *queue.Task, byID map[string]*queue.Task) string {
+	if t.WaitFor == "" {
+		return ""
+	}
+	dep := byID[t.WaitFor]
+	if dep == nil {
+		return ""
+	}
+	switch dep.Status {
+	case queue.StatusQueued, queue.StatusRunning, queue.StatusSplit:
+		return "waiting for " + dep.ID + " (" + dep.Title + ") to finish"
+	}
+	return ""
+}
+
+// MachineTime adds up, per source, how long its tasks ran on this Mac
+// between from and to (cloud models don't use the Mac).
+func MachineTime(cfg config.Config, tasks []*queue.Task, from, to time.Time) map[string]time.Duration {
+	used := map[string]time.Duration{}
+	for _, t := range tasks {
+		for _, a := range t.Attempts {
+			if a.Started.IsZero() {
+				continue
+			}
+			if spec, ok := cfg.Spec(a.Model); ok && spec.Cloud() {
+				continue
+			}
+			start, end := a.Started, a.Ended
+			if end.IsZero() {
+				end = to
+			}
+			if start.Before(from) {
+				start = from
+			}
+			if end.After(to) {
+				end = to
+			}
+			if end.After(start) {
+				used[queue.SourceOf(t)] += end.Sub(start)
+			}
+		}
+	}
+	return used
+}
+
+func shares(cfg config.Config) map[string]float64 {
+	out := map[string]float64{}
+	for _, o := range cfg.Standing {
+		if o.Share > 0 {
+			out["standing:"+o.Name] = o.Share
+		}
+	}
+	return out
+}
+
+// orderWaiting sorts the queue: higher priority first; within a priority,
+// the source that has had the least machine time lately (divided by its
+// share) goes next, so no one kind of work takes over; then oldest first.
+func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share map[string]float64) {
+	load := func(t *queue.Task) float64 {
+		s := queue.SourceOf(t)
+		w := share[s]
+		if w <= 0 {
+			w = 1
+		}
+		return used[s].Seconds() / w
+	}
+	sort.SliceStable(waiting, func(i, j int) bool {
+		a, b := waiting[i], waiting[j]
+		if a.Priority != b.Priority {
+			return a.Priority > b.Priority
+		}
+		if la, lb := load(a), load(b); la != lb {
+			return la < lb
+		}
+		return a.Created.Before(b.Created)
+	})
+}
+
 func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 	added := 0
 	for _, o := range cfg.Standing {
@@ -572,6 +654,7 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 		}
 		group := "standing:" + o.Name
 		var last, lastCreated time.Time
+		var latest *queue.Task
 		pending := false
 		for _, t := range tasks {
 			if t.Group != group {
@@ -585,10 +668,13 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 				last = t.Updated
 			}
 			if t.Created.After(lastCreated) {
-				lastCreated = t.Created
+				lastCreated, latest = t.Created, t
 			}
 		}
-		if pending || !standingDue(o, last, lastCreated, time.Now()) {
+		// A tick that went well can ask for the next one straight away
+		// ("now") or as soon as a task it submitted has finished.
+		follow := latest != nil && latest.Status == queue.StatusDone && latest.Next != ""
+		if pending || !(follow || standingDue(o, last, lastCreated, time.Now())) {
 			continue
 		}
 		kind := o.Kind
@@ -600,7 +686,10 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 			prompt = strings.Join(o.Command, " ")
 		}
 		t := &queue.Task{Title: "standing: " + o.Name, Prompt: prompt, Project: config.ExpandHome(o.Project), Kind: kind,
-			Command: o.Command, Cloud: o.Cloud, Priority: o.Priority, Group: group}
+			Command: o.Command, Cloud: o.Cloud, Priority: o.Priority, Group: group, Source: group}
+		if follow && latest.Next != "now" {
+			t.WaitFor = latest.Next
+		}
 		if err := queue.Add(t); err != nil {
 			w.logf("standing order %s: %v", o.Name, err)
 			continue

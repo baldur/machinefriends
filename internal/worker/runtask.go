@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -299,7 +300,10 @@ func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) stageResult 
 	os.Remove(report) // a report from an earlier attempt says nothing about this one
 	cmd := exec.CommandContext(ctx, t.Command[0], t.Command[1:]...)
 	cmd.Dir = t.Project
-	cmd.Env = append(os.Environ(), "MF_TASK_ID="+t.ID, "MF_TASK_DIR="+queue.TaskDir(t.ID), "MF_REPORT="+report)
+	// MF_SOURCE and MF_PRIORITY make the tasks it submits count as its own
+	// work: same priority, same fair share.
+	cmd.Env = append(os.Environ(), "MF_TASK_ID="+t.ID, "MF_TASK_DIR="+queue.TaskDir(t.ID), "MF_REPORT="+report,
+		"MF_SOURCE="+queue.SourceOf(t), "MF_PRIORITY="+strconv.Itoa(t.Priority))
 	cmd.Stdout, cmd.Stderr = fu.f, fu.f
 	tools.SetProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
@@ -343,6 +347,10 @@ func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) stageResult 
 		t.Status, t.Note, t.Result = queue.StatusDone, "", r.Summary
 		t.Verdict, t.Confidence = r.Verdict, r.Confidence
 		t.Evidence = append([]string{"reported by the command"}, r.Evidence...)
+		if r.Remaining != nil {
+			t.Backlog = &queue.Backlog{Remaining: max(0, *r.Remaining), Done: r.Done, Unit: r.Unit}
+		}
+		t.Next = r.Next
 		if r.Verdict == queue.VerdictRejected {
 			t.Status, t.Note = queue.StatusFailed, r.Summary
 		}
@@ -356,6 +364,13 @@ type commandReport struct {
 	Confidence float64  `json:"confidence"` // 0 to 1
 	Summary    string   `json:"summary"`
 	Evidence   []string `json:"evidence"`
+	// How much is left: a standing order's progress towards its goal.
+	Remaining *int   `json:"remaining"`
+	Done      int    `json:"done"`
+	Unit      string `json:"unit"`
+	// "now" or a task ID: queue the standing order's next run straight
+	// away (after that task has finished) instead of after its interval.
+	Next string `json:"next"`
 }
 
 func readReport(path string) (commandReport, bool) {

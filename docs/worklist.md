@@ -284,7 +284,7 @@ Recurring work the worker queues by itself, e.g. nightshift (see
 "standing": [
   {"name": "nightshift", "project": "~/Documents/Code/paddlesnitch.com",
    "command": ["bash", "-c", "NIGHT_RUN_MINUTES=50 bash <(git -C ~/Documents/Code/paddlesnitch.com show origin/main:scripts/night-shift/run.sh) --once"],
-   "interval_minutes": 10, "priority": -10, "enabled": true}
+   "interval_minutes": 10, "priority": -5, "enabled": true}
 ]
 ```
 
@@ -303,8 +303,33 @@ confidence; a command that knows what it did writes `$MF_REPORT`:
 {"verdict": "accepted", "confidence": 0.9, "summary": "submitted 40 emails", "evidence": ["..."]}
 ```
 
-Commands also get `MF_TASK_ID` and `MF_TASK_DIR`. For recurring work on your
-own things (mail, files, feeds) see [chores.md](chores.md).
+The report can also say how much is left and when to run next:
+
+```json
+{"verdict": "accepted", "confidence": 0.9, "summary": "submitted 60 emails as 1206-1530-ab12",
+ "remaining": 38412, "done": 1588, "unit": "emails", "next": "1206-1530-ab12"}
+```
+
+`remaining`/`done`/`unit` are the order's progress towards its `goal` (e.g.
+`"goal": "sort the whole inbox"`), shown by `status`. `next` is a task ID
+(queue the next run now, start it once that task has finished, however it
+ended) or `"now"`; without it, the order waits for its interval. Only a run
+that finished well can chain, so a failing command falls back to the interval.
+
+Commands also get `MF_TASK_ID`, `MF_TASK_DIR`, `MF_SOURCE` and `MF_PRIORITY`.
+Tasks they submit inherit the last two, so a chore's model work has the
+chore's priority and counts toward its share. For recurring work on your own
+things (mail, files, feeds) see [chores.md](chores.md).
+
+### Sharing the Mac between kinds of work
+
+Every task has a source: its standing order (`standing:gmail`) or else its
+project. Higher priority goes first; within a priority, the source that has
+used the least machine time in the last 24 hours goes next, divided by its
+`share` (default 1; `"share": 2` gets twice the time). So a 50-minute
+nightshift run counts as 50 minutes, a chore that queues lots of small tasks
+can't crowd out the rest, and nothing waits forever behind one busy source.
+`status` lists each source's machine time over the last day.
 
 ## Data tasks: files, images and per-item results
 
