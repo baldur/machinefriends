@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -70,7 +71,9 @@ const QueueHelp = `work queue:
   machinefriends wait ID [--json] [--timeout MIN]   wait for a task's verdict
       exit codes: 0 accepted, 3 rejected, 4 uncertain, 5 needs input (answer it),
       6 failed/blocked/cancelled, 7 timed out
-  machinefriends queue [--all]           list tasks (finished ones from the last day)
+  machinefriends queue [--all|--done] [--since 7d]
+                                         list tasks (finished ones from the last day;
+                                         --all everything, --done finished results only)
   machinefriends show ID [--log|--json]  contract, verdict and evidence, attempts, result
   machinefriends mark ID good|bad        say whether a result was right (apply and
                                          discard count as good and bad by themselves)
@@ -79,7 +82,8 @@ const QueueHelp = `work queue:
   machinefriends cancel ID               stop a task
   machinefriends retry ID [--stronger|--strength N]  run it again, optionally with a stronger model
   machinefriends answer ID "text"        answer a task's question and queue it again
-  machinefriends apply ID                apply a reviewed task's changes to the project (uncommitted)
+  machinefriends apply ID                apply a reviewed task's changes to the project (uncommitted);
+                                         for a data task, run the project's "apply" command on its results
   machinefriends discard ID              throw a task's branch away
   machinefriends status                  worker, machine, budget and queue at a glance
   machinefriends spend                   cloud spending
@@ -362,10 +366,31 @@ func VisibleTasks(all bool) []*queue.Task {
 }
 
 func Queue(args []string) error {
-	all := len(args) > 0 && args[0] == "--all"
-	tasks := VisibleTasks(all)
+	var all, done bool
+	var since time.Duration
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--all":
+			all = true
+		case "--done":
+			done, all = true, true
+		case "--since":
+			if i+1 >= len(args) {
+				return errors.New("--since needs a duration, e.g. 7d or 12h")
+			}
+			i++
+			d, err := parseSince(args[i])
+			if err != nil {
+				return err
+			}
+			since, all = d, true
+		default:
+			return fmt.Errorf("unknown flag %s (queue [--all] [--done] [--since 7d])", args[i])
+		}
+	}
+	tasks := filterTasks(VisibleTasks(all), done, since, time.Now())
 	if len(tasks) == 0 {
-		ui.Say("%s\n", "the queue is empty")
+		ui.Say("%s\n", "no tasks to show")
 		return nil
 	}
 	ui.Say("%s%-16s %-11s %-13s %-9s %4s %7s  %s%s\n", ui.ColorDim, "ID", "STATUS", "MODEL", "PROJECT", "AGE", "COST", "TITLE / NOTE", ui.ColorReset)
@@ -373,6 +398,38 @@ func Queue(args []string) error {
 		ui.Say("%s\n", TaskLine(t))
 	}
 	return nil
+}
+
+// filterTasks keeps finished tasks only (done) and tasks updated within
+// since (0: any time).
+func filterTasks(tasks []*queue.Task, done bool, since time.Duration, now time.Time) []*queue.Task {
+	var out []*queue.Task
+	for _, t := range tasks {
+		if done && t.Status != queue.StatusDone && t.Status != queue.StatusReview {
+			continue
+		}
+		if since > 0 && now.Sub(t.Updated) > since {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// parseSince reads 7d, 12h or 30m.
+func parseSince(s string) (time.Duration, error) {
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		days, err := strconv.Atoi(n)
+		if err != nil || days <= 0 {
+			return 0, fmt.Errorf("--since %q: use e.g. 7d, 12h or 30m", s)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("--since %q: use e.g. 7d, 12h or 30m", s)
+	}
+	return d, nil
 }
 
 func Show(args []string) error {
@@ -598,6 +655,9 @@ func Apply(args []string) error {
 	if err != nil {
 		return err
 	}
+	if t.Kind == queue.KindData {
+		return applyData(t)
+	}
 	if t.Status != queue.StatusReview || t.Branch == "" {
 		return fmt.Errorf("task %s has no changes to apply (status %s)", t.ID, t.Status)
 	}
@@ -624,6 +684,44 @@ func Apply(args []string) error {
 		return nil
 	})
 	ui.Say("applied %s to %s as uncommitted changes; review with git diff, then commit\n", t.ID, t.Project)
+	return nil
+}
+
+// applyData hands a finished data task's results to the project's apply
+// command (.machinefriends.json "apply"), which does whatever the results
+// call for: label mail, move files. MachineFriends itself changes nothing.
+func applyData(t *queue.Task) error {
+	if t.Status != queue.StatusDone && t.Status != queue.StatusReview {
+		return fmt.Errorf("task %s is %s; only finished results can be applied", t.ID, t.Status)
+	}
+	if t.Verdict == queue.VerdictRejected {
+		return fmt.Errorf("task %s was rejected; retry it instead", t.ID)
+	}
+	if !t.Applied.IsZero() {
+		return fmt.Errorf("task %s was already applied at %s", t.ID, t.Applied.Format("2006-01-02 15:04"))
+	}
+	pc := queue.LoadProjectConfig(t.Project)
+	if len(pc.Apply) == 0 {
+		return fmt.Errorf("the project %s has no \"apply\" command in .machinefriends.json; the results are in %s", t.Project, queue.OutDir(t.ID))
+	}
+	cmd := exec.Command(pc.Apply[0], pc.Apply[1:]...)
+	cmd.Dir = t.Project
+	cmd.Env = append(os.Environ(), "MF_TASK_ID="+t.ID, "MF_TASK_DIR="+queue.TaskDir(t.ID),
+		"MF_RESULTS="+filepath.Join(queue.OutDir(t.ID), "results.jsonl"),
+		"MF_RESULT_MD="+filepath.Join(queue.OutDir(t.ID), "result.md"),
+		"MF_INPUTS="+queue.InputsDir(t.ID),
+		"MF_VERDICT="+t.Verdict, fmt.Sprintf("MF_CONFIDENCE=%.2f", t.Confidence))
+	out, err := cmd.CombinedOutput()
+	ui.Say("%s", out)
+	if err != nil {
+		return fmt.Errorf("%s failed: %v", strings.Join(pc.Apply, " "), err)
+	}
+	queue.Update(t.ID, func(t *queue.Task) error {
+		t.Status, t.Note, t.Applied = queue.StatusDone, "applied by "+strings.Join(pc.Apply, " "), time.Now()
+		t.Decision = "good" // applying is a vote for the result (see calibration)
+		return nil
+	})
+	ui.Say("applied %s with %s\n", t.ID, strings.Join(pc.Apply, " "))
 	return nil
 }
 
@@ -700,6 +798,9 @@ func StatusText() string {
 		state := "off"
 		if o.Enabled {
 			state = fmt.Sprintf("every %.0f min", o.IntervalMinutes)
+			if o.At != "" {
+				state = "daily at " + o.At
+			}
 		}
 		fmt.Fprintf(&b, "standing order %s: %s (%s)\n", o.Name, state, o.Project)
 	}

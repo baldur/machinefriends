@@ -487,3 +487,68 @@ func TestChainKeepsWorkPastAnEmptyPart(t *testing.T) {
 		t.Error("part 3 must start from part 2's branch, which carries part 1's work")
 	}
 }
+
+func TestTimeoutsCountTowardTheAttemptLimit(t *testing.T) {
+	cfg := testkit.Home(t)
+	cmd := &queue.Task{Kind: queue.KindCommand}
+	for i := 1; i <= cfg.Worker.MaxAttempts; i++ {
+		cmd.Attempts = append(cmd.Attempts, queue.Attempt{Outcome: "timeout"})
+		applyOutcome(cmd, "timeout", "ran out of time", testkit.Spec("command", 1, false), cfg)
+		want := queue.StatusQueued
+		if i == cfg.Worker.MaxAttempts {
+			want = queue.StatusFailed
+		}
+		if cmd.Status != want {
+			t.Fatalf("command timeout %d: status %s, want %s (%s)", i, cmd.Status, want, cmd.Note)
+		}
+	}
+	if cmd.MinStrength != 0 {
+		t.Error("a command has no stronger model to move to")
+	}
+	// An agent task still moves to a stronger model, until the limit.
+	agent := &queue.Task{Kind: queue.KindAgent, Attempts: []queue.Attempt{{Outcome: "timeout"}}}
+	applyOutcome(agent, "timeout", "ran out of time", testkit.Spec("small", 2, false), cfg)
+	if agent.Status != queue.StatusQueued || agent.MinStrength != 3 {
+		t.Errorf("agent timeout: %s %d", agent.Status, agent.MinStrength)
+	}
+}
+
+func TestStandingOrderAtATimeOfDay(t *testing.T) {
+	o := config.StandingOrder{At: "05:00", IntervalMinutes: 1}
+	day := func(h, m int) time.Time { return time.Date(2026, 12, 6, h, m, 0, 0, time.Local) }
+	if standingDue(o, time.Time{}, time.Time{}, day(4, 59)) {
+		t.Error("not before the time")
+	}
+	if !standingDue(o, time.Time{}, time.Time{}, day(5, 0)) {
+		t.Error("due at the time")
+	}
+	if !standingDue(o, day(1, 0), day(0, 30), day(9, 0)) {
+		t.Error("a run before today's time doesn't count")
+	}
+	if standingDue(o, day(5, 20), day(5, 1), day(23, 0)) {
+		t.Error("only once a day")
+	}
+	if !standingDue(o, day(5, 20), day(5, 1), day(5, 0).Add(24*time.Hour)) {
+		t.Error("due again the next day")
+	}
+}
+
+func TestCommandsReportTheirOwnVerdict(t *testing.T) {
+	dir := t.TempDir()
+	silent, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "quiet", Command: []string{"true"}}, "unused")
+	if silent.Verdict != queue.VerdictUncertain || silent.Confidence > 0.5 {
+		t.Errorf("exiting 0 alone isn't proof of work: %s %.2f", silent.Verdict, silent.Confidence)
+	}
+	script := `printf '{"verdict":"accepted","confidence":0.8,"summary":"labelled 40 emails","evidence":["40 of 40 items"]}' > "$MF_REPORT"`
+	got, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "report",
+		Command: []string{"sh", "-c", script}}, "unused")
+	if got.Status != queue.StatusDone || got.Verdict != queue.VerdictAccepted || got.Confidence != 0.8 ||
+		got.Result != "labelled 40 emails" || !strings.Contains(strings.Join(got.Evidence, " "), "40 of 40") {
+		t.Errorf("the command's report should be the verdict: %+v", got)
+	}
+	bad, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "report",
+		Command: []string{"sh", "-c", `echo '{"verdict":"rejected","summary":"feed was empty"}' > "$MF_REPORT"`}}, "unused")
+	if bad.Status != queue.StatusFailed || bad.Note != "feed was empty" {
+		t.Errorf("a rejected report fails the task: %s %q", bad.Status, bad.Note)
+	}
+}

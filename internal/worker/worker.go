@@ -571,7 +571,7 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 			continue
 		}
 		group := "standing:" + o.Name
-		var last time.Time
+		var last, lastCreated time.Time
 		pending := false
 		for _, t := range tasks {
 			if t.Group != group {
@@ -584,8 +584,11 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 			if t.Updated.After(last) {
 				last = t.Updated
 			}
+			if t.Created.After(lastCreated) {
+				lastCreated = t.Created
+			}
 		}
-		if pending || time.Since(last).Minutes() < o.IntervalMinutes {
+		if pending || !standingDue(o, last, lastCreated, time.Now()) {
 			continue
 		}
 		kind := o.Kind
@@ -606,6 +609,21 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 		added++
 	}
 	return added
+}
+
+// standingDue reports whether a standing order should queue another task:
+// with "at", once a day from that local time (a run already queued since
+// then counts); otherwise when the last task finished an interval ago.
+func standingDue(o config.StandingOrder, lastFinished, lastCreated, now time.Time) bool {
+	if o.At != "" {
+		at, err := time.ParseInLocation("15:04", o.At, now.Location())
+		if err != nil {
+			return false
+		}
+		today := time.Date(now.Year(), now.Month(), now.Day(), at.Hour(), at.Minute(), 0, 0, now.Location())
+		return !now.Before(today) && lastCreated.Before(today)
+	}
+	return now.Sub(lastFinished).Minutes() >= o.IntervalMinutes
 }
 
 // finishSplit closes a split task when all its parts are finished.

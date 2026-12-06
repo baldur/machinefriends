@@ -231,7 +231,19 @@ func applyOutcome(t *queue.Task, outcome, summary string, spec config.ModelSpec,
 	case "unavailable":
 		// The model can't be used now; another one gets the task.
 		t.Status, t.Note = queue.StatusQueued, spec.Name+" unavailable: "+ui.TruncRunes(summary, 160)
-	case "escalate", "stuck", "timeout":
+	case "timeout":
+		// A task that keeps running out of time shouldn't run forever, and a
+		// command has no stronger model to move to.
+		switch {
+		case tooManyFailures(t, cfg):
+			t.Status, t.Note = queue.StatusFailed, fmt.Sprintf("%s (%d attempts)", summary, failedAttempts(t))
+			return
+		case t.Kind == queue.KindCommand:
+			t.Status, t.Note = queue.StatusQueued, "retrying after: "+summary
+			return
+		}
+		fallthrough
+	case "escalate", "stuck":
 		// Needs a stronger model. If there is none, a person has to look.
 		t.MinStrength = max(t.MinStrength, spec.Strength+1)
 		if t.MinStrength > cfg.MaxStrength() {
@@ -240,18 +252,28 @@ func applyOutcome(t *queue.Task, outcome, summary string, spec config.ModelSpec,
 			t.Status, t.Note = queue.StatusQueued, fmt.Sprintf("needs strength %d+: %s", t.MinStrength, summary)
 		}
 	default: // failed, crashed
-		failures := 0
-		for _, a := range t.Attempts {
-			if a.Outcome == "failed" || a.Outcome == "crashed" {
-				failures++
-			}
-		}
-		if failures >= cfg.Worker.MaxAttempts {
+		if tooManyFailures(t, cfg) {
 			t.Status, t.Note = queue.StatusFailed, summary
 		} else {
 			t.Status, t.Note = queue.StatusQueued, "retrying after: "+summary
 		}
 	}
+}
+
+// failedAttempts counts the attempts that failed, crashed or ran out of time.
+func failedAttempts(t *queue.Task) int {
+	n := 0
+	for _, a := range t.Attempts {
+		switch a.Outcome {
+		case "failed", "crashed", "timeout":
+			n++
+		}
+	}
+	return n
+}
+
+func tooManyFailures(t *queue.Task, cfg config.Config) bool {
+	return failedAttempts(t) >= max(1, cfg.Worker.MaxAttempts)
 }
 
 func runChatTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, opts map[string]any, onStats func(llm.Stats)) stageResult {
@@ -273,8 +295,11 @@ func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) stageResult 
 	if len(t.Command) == 0 {
 		return plain("failed", "no command given")
 	}
+	report := filepath.Join(queue.TaskDir(t.ID), "report.json")
+	os.Remove(report) // a report from an earlier attempt says nothing about this one
 	cmd := exec.CommandContext(ctx, t.Command[0], t.Command[1:]...)
 	cmd.Dir = t.Project
+	cmd.Env = append(os.Environ(), "MF_TASK_ID="+t.ID, "MF_TASK_DIR="+queue.TaskDir(t.ID), "MF_REPORT="+report)
 	cmd.Stdout, cmd.Stderr = fu.f, fu.f
 	tools.SetProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
@@ -302,10 +327,53 @@ func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) stageResult 
 	if err != nil {
 		return plain("failed", err.Error())
 	}
-	return stageResult{"done", "command finished", func(t *queue.Task) {
-		t.Status, t.Note, t.Result = queue.StatusDone, "", "command finished"
-		t.Verdict, t.Confidence, t.Evidence = queue.VerdictAccepted, 0.9, []string{"exit status 0: " + strings.Join(t.Command, " ")}
+	r, ok := readReport(report)
+	if !ok {
+		return stageResult{"done", "command finished", func(t *queue.Task) {
+			t.Status, t.Note, t.Result = queue.StatusDone, "", "command finished"
+			// Exiting 0 only says the command didn't crash: it may have done
+			// nothing (paused, nothing to do). Commands that can tell say so
+			// in $MF_REPORT.
+			t.Verdict, t.Confidence = queue.VerdictUncertain, 0.5
+			t.Evidence = []string{"exit status 0: " + strings.Join(t.Command, " "),
+				"the command did not report what it did (it can write $MF_REPORT)"}
+		}}
+	}
+	return stageResult{"done", ui.TruncRunes(r.Summary, 200), func(t *queue.Task) {
+		t.Status, t.Note, t.Result = queue.StatusDone, "", r.Summary
+		t.Verdict, t.Confidence = r.Verdict, r.Confidence
+		t.Evidence = append([]string{"reported by the command"}, r.Evidence...)
+		if r.Verdict == queue.VerdictRejected {
+			t.Status, t.Note = queue.StatusFailed, r.Summary
+		}
 	}}
+}
+
+// commandReport is what a command may write to $MF_REPORT about its own
+// work, so its verdict says more than "it exited 0".
+type commandReport struct {
+	Verdict    string   `json:"verdict"`    // accepted, uncertain or rejected
+	Confidence float64  `json:"confidence"` // 0 to 1
+	Summary    string   `json:"summary"`
+	Evidence   []string `json:"evidence"`
+}
+
+func readReport(path string) (commandReport, bool) {
+	var r commandReport
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &r) != nil {
+		return r, false
+	}
+	switch r.Verdict {
+	case queue.VerdictAccepted, queue.VerdictUncertain, queue.VerdictRejected:
+	default:
+		r.Verdict = queue.VerdictUncertain
+	}
+	r.Confidence = clampConfidence(r.Confidence)
+	if r.Summary == "" {
+		r.Summary = "command finished"
+	}
+	return r, true
 }
 
 // agentFor makes an unattended slot for a model spec.

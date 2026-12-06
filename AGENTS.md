@@ -37,6 +37,8 @@ Packages, lowest first (a package only imports the ones above it):
   guide's reference text and /ask
 - internal/testkit: test helpers (fake Ollama, capture UI, temp MF_HOME, git repo)
 - main.go: calls repl.Main; docs/docs.go embeds docs/*.md for the guide
+- docs/chores.md: recurring work on the person's own things (the seam:
+  gather, data task, apply)
 - docs/worklist.md: the queue; docs/nightshift.md and
   docs/paddlesnitch-setup.md: nightshift on MachineFriends
 

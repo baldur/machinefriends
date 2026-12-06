@@ -159,7 +159,8 @@ type StandingOrder struct {
 	Prompt          string   `json:"prompt,omitempty"`
 	Cloud           string   `json:"cloud,omitempty"` // commands always run locally
 	IntervalMinutes float64  `json:"interval_minutes"`
-	Priority        int      `json:"priority"` // negative = after everything else
+	At              string   `json:"at,omitempty"` // "05:00": once a day from this local time (instead of the interval)
+	Priority        int      `json:"priority"`     // negative = after everything else
 	Enabled         bool     `json:"enabled"`
 }
 

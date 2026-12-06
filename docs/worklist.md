@@ -267,9 +267,13 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   "exec": ["pnpm test", "pnpm --filter web test"],
   "test": "pnpm test",
   "model": "local-big",
-  "network": false
+  "network": false,
+  "apply": ["python3", "chore.py", "apply"]
 }
 ```
+
+`apply` is the command `machinefriends apply ID` runs for the project's data
+tasks, with the results in `$MF_RESULTS` (see [chores.md](chores.md)).
 
 ## Standing orders
 
@@ -288,7 +292,19 @@ A command task is stopped after `worker.task_minutes` (default 60), so keep
 the command shorter than that (here `NIGHT_RUN_MINUTES=50`).
 
 A new task is queued when the previous one has finished and the interval has
-passed; like every task, it only starts when the machine allows.
+passed, or, with `"at": "05:00"` instead of an interval, once a day from that
+local time. Like every task, it only starts when the machine allows.
+
+A command that keeps running out of time stops after `worker.max_attempts`
+(timeouts count as failures). Exiting 0 alone is recorded as uncertain at 0.5
+confidence; a command that knows what it did writes `$MF_REPORT`:
+
+```json
+{"verdict": "accepted", "confidence": 0.9, "summary": "submitted 40 emails", "evidence": ["..."]}
+```
+
+Commands also get `MF_TASK_ID` and `MF_TASK_DIR`. For recurring work on your
+own things (mail, files, feeds) see [chores.md](chores.md).
 
 ## Data tasks: files, images and per-item results
 

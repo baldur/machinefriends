@@ -151,6 +151,7 @@ type Task struct {
 	Judged        []string                  `json:"judged,omitempty"`         // models that evaluated the current result
 	Passes        []string                  `json:"passes,omitempty"`         // models that did per-item passes (thorough: two)
 	Decision      string                    `json:"decision,omitempty"`       // the submitter's judgement: good or bad (apply, discard, mark)
+	Applied       time.Time                 `json:"applied,omitzero"`         // when apply ran (a data task's results handed to the project's apply command)
 	Checks        string                    `json:"checks,omitempty"`         // "passed", "none" (code tasks)
 	Reviews       []Review                  `json:"reviews,omitempty"`
 	Verdict       string                    `json:"verdict,omitempty"`
@@ -348,6 +349,10 @@ type ProjectConfig struct {
 	// Network lets a task's commands (tests, builds) reach the internet,
 	// e.g. to download dependencies. Off by default: only this machine.
 	Network bool `json:"network,omitempty"`
+	// Apply is the command `machinefriends apply` runs for the project's data
+	// tasks, e.g. ["python3", "chore.py", "apply"]. It gets the results in
+	// MF_RESULTS (results.jsonl) and decides itself what to do with them.
+	Apply []string `json:"apply,omitempty"`
 }
 
 // TestCommand is what an unattended task must pass before <done> counts:

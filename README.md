@@ -67,6 +67,8 @@ machinefriends apply <id>            # take a finished task's change
 
 ## Docs
 
+- [docs/chores.md](docs/chores.md): recurring work on your own things (mail,
+  files, feeds) through a data task you approve
 - [docs/worklist.md](docs/worklist.md): the queue, scheduling rules, models and
   budget, privacy and safety, per-project settings.
 - [docs/nightshift.md](docs/nightshift.md): an example of an existing overnight

@@ -3,8 +3,10 @@ package cli
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/testkit"
@@ -132,5 +134,71 @@ func TestCalibration(t *testing.T) {
 	}
 	if err := Mark([]string{"nope", "good"}); err == nil {
 		t.Error("unknown task should fail")
+	}
+}
+
+func TestQueueFilters(t *testing.T) {
+	now := time.Now()
+	tasks := []*queue.Task{
+		{ID: "done-new", Status: queue.StatusDone, Updated: now.Add(-time.Hour)},
+		{ID: "done-old", Status: queue.StatusDone, Updated: now.Add(-10 * 24 * time.Hour)},
+		{ID: "failed", Status: queue.StatusFailed, Updated: now},
+		{ID: "queued", Status: queue.StatusQueued, Updated: now},
+	}
+	ids := func(ts []*queue.Task) string {
+		var out []string
+		for _, t := range ts {
+			out = append(out, t.ID)
+		}
+		return strings.Join(out, " ")
+	}
+	if got := ids(filterTasks(tasks, true, 0, now)); got != "done-new done-old" {
+		t.Errorf("--done = %s", got)
+	}
+	week, err := parseSince("7d")
+	if err != nil || week != 7*24*time.Hour {
+		t.Fatalf("7d = %v %v", week, err)
+	}
+	if got := ids(filterTasks(tasks, true, week, now)); got != "done-new" {
+		t.Errorf("--done --since 7d = %s", got)
+	}
+	for _, bad := range []string{"x", "0d", "-1h"} {
+		if _, err := parseSince(bad); err == nil {
+			t.Errorf("%q should be refused", bad)
+		}
+	}
+}
+
+func TestApplyHandsDataResultsToTheProject(t *testing.T) {
+	testkit.Home(t)
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, ".machinefriends.json"),
+		[]byte(`{"apply": ["sh", "-c", "cp \"$MF_RESULTS\" applied.jsonl && echo \"$MF_VERDICT $MF_CONFIDENCE\" > verdict.txt"]}`), 0644)
+	task := &queue.Task{Kind: queue.KindData, Project: dir, Prompt: "label", Status: queue.StatusDone,
+		Verdict: queue.VerdictAccepted, Confidence: 0.82}
+	queue.Add(task)
+	os.MkdirAll(queue.OutDir(task.ID), 0755)
+	os.WriteFile(filepath.Join(queue.OutDir(task.ID), "results.jsonl"), []byte(`{"item":"a.txt","label":"x"}`+"\n"), 0644)
+	if err := Apply([]string{task.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "applied.jsonl")); !strings.Contains(string(b), `"label":"x"`) {
+		t.Errorf("the apply command should get the results: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "verdict.txt")); string(b) != "accepted 0.82\n" {
+		t.Errorf("and the verdict: %q", b)
+	}
+	got, _ := queue.Read(task.ID)
+	if got.Applied.IsZero() || got.Decision != "good" {
+		t.Errorf("applying is recorded and counts as good: %+v", got)
+	}
+	if err := Apply([]string{task.ID}); err == nil || !strings.Contains(err.Error(), "already applied") {
+		t.Errorf("applying twice should be refused: %v", err)
+	}
+	// No apply command: say where the results are.
+	other := &queue.Task{Kind: queue.KindData, Project: t.TempDir(), Prompt: "label", Status: queue.StatusDone}
+	queue.Add(other)
+	if err := Apply([]string{other.ID}); err == nil || !strings.Contains(err.Error(), "no \"apply\" command") {
+		t.Errorf("err = %v", err)
 	}
 }

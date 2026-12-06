@@ -53,7 +53,7 @@ func init() {
 
 		// The work queue (see `machinefriends --help`).
 		"submit":      {"/submit [flags] TASK", "queue a task for this project (--local-only, --compare a,b, --kind chat...)", queueCmd(cli.Submit)},
-		"queue":       {"/queue [--all]", "show the work queue (ctrl-w in the full-screen view)", cmdQueue},
+		"queue":       {"/queue [--all|--done] [--since 7d]", "show the work queue (ctrl-w in the full-screen view)", cmdQueue},
 		"task":        {"/task ID [--log]", "a queued task: attempts, result, branch", queueCmd(cli.Show)},
 		"cancel":      {"/cancel ID", "stop a queued or running task", queueCmd(cli.Cancel)},
 		"retry":       {"/retry ID [--stronger]", "queue a task again", queueCmd(cli.Retry)},
