@@ -14,10 +14,9 @@ Amazon Bedrock is optional, for work that overflows or needs a stronger model.
 macOS will ask once for some permissions, and they are worth knowing about:
 the worker needs access to your **Documents** folder (or Desktop,
 Downloads) if your projects live there, and a chore that drives an app
-(Mail, Photos) needs permission to control it. An unsigned build counts as
-a new app each time you rebuild, so the questions can come back after an
-update; signing your builds with your own certificate, or keeping projects
-in a folder like `~/code`, avoids that. The worker waits while a question
+(Mail, Photos) needs permission to control it. A signed build keeps your
+answers across updates (see Install); an unsigned one counts as a new app
+each time, so the questions come back. The worker waits while a question
 is open, so `status` may show it as not running until you answer.
 
 ## What it does
@@ -48,10 +47,18 @@ Requires macOS on Apple Silicon, Go 1.26+, git and Ollama with at least one
 model pulled. Bedrock is optional and uses your AWS credentials.
 
 ```sh
-go install github.com/baldur/machinefriends@latest   # or: go build -o ~/.local/bin/machinefriends .
-machinefriends worker install                        # run the worker now and at every login
-machinefriends status                                # is it running, is the Mac free, what's queued
+make install                     # build, sign, install to ~/.local/bin
+machinefriends worker install    # run the worker now and at every login
+machinefriends status            # is it running, is the Mac free, what's queued
 ```
+
+**Sign your builds** so macOS remembers the worker's permissions: create a
+code-signing certificate once (Keychain Access → Certificate Assistant →
+Create a Certificate, name `MachineFriends Local`, Identity Type *Self-Signed
+Root*, Certificate Type *Code Signing*) and `make install` signs every build
+with it. Without it, macOS treats each rebuild as a new app and asks for
+access to Documents (and to control Mail, for a chore that uses it) again.
+`go install github.com/baldur/machinefriends@latest` works too, unsigned.
 
 ## Give it work
 

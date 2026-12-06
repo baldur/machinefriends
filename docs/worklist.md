@@ -460,8 +460,9 @@ machinefriends worker                # or run it in a terminal instead
 The first time the worker opens a project in a protected folder
 (Documents, Desktop, Downloads), macOS asks whether "machinefriends" may
 access it, and the worker waits until you answer; allow it, or change it
-later in System Settings → Privacy & Security → Files and Folders. A rebuilt,
-unsigned binary may be asked again.
+later in System Settings → Privacy & Security → Files and Folders. Builds
+signed by `make install` keep the answer; a rebuilt, unsigned binary is
+asked again.
 
 Only one worker runs at a time. If you start `machinefriends worker` in a
 terminal, the background one waits (it retries every minute) and takes over
