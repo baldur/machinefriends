@@ -28,7 +28,7 @@ import (
 // task's folder, so the model sees a fixed snapshot). The contract says how:
 //
 //	per_item: one result per input file with the contract's fields (e.g.
-//	          label: "kayak|canoe|sup|none"), written to out/results.jsonl
+//	          label: "cat|dog|bird|none"), written to out/results.jsonl
 //	          and out/results.csv. Images go to a vision model.
 //	whole:    one result from all inputs together (a summary, a comparison),
 //	          written to out/result.md.

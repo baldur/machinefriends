@@ -131,6 +131,9 @@ type Config struct {
 		TaskMinutes   int `json:"task_minutes"` // hard time limit per attempt
 		MaxAttempts   int `json:"max_attempts"`
 		MaxRevisions  int `json:"max_revisions"` // times an evaluator may send a result back
+		// The chip's memory bandwidth in GB/s, to compare `usage` with; known
+		// Apple chips are filled in, newer ones may need it.
+		MemoryBandwidthGBs float64 `json:"memory_bandwidth_gbs,omitempty"`
 	} `json:"worker"`
 	// Roles: sampling options per pipeline stage (understand, confirm,
 	// execute, evaluate), optionally per task kind as "execute:chat".
@@ -146,14 +149,19 @@ type Config struct {
 
 // StandingOrder is recurring work: the worker queues a new task from it
 // whenever the previous one has finished and the interval has passed (and,
-// like any task, runs it only when the machine allows). Nightshift is one:
+// like any task, runs it only when the machine allows). Either inline:
 //
-//	{"name": "nightshift", "project": "~/Documents/Code/paddlesnitch.com",
-//	 "command": ["bash", "-c", "NIGHT_RUN_MINUTES=50 bash <(git -C ~/Documents/Code/paddlesnitch.com show origin/main:scripts/night-shift/run.sh) --once"],
-//	 "interval_minutes": 10, "priority": -10, "enabled": true}
+//	{"name": "nightly-report", "project": "~/code/my-app",
+//	 "command": ["./scripts/report.sh"], "interval_minutes": 1440, "enabled": true}
+//
+// or pointing at a chore, a project that describes itself in the "chore"
+// block of its own .machinefriends.json (see ChoreManifest):
+//
+//	{"chore": "~/code/my-chores/photo-labels", "enabled": true}
 type StandingOrder struct {
-	Name            string   `json:"name"`
-	Project         string   `json:"project"`
+	Chore           string   `json:"chore,omitempty"` // a chore project; its manifest fills in the rest
+	Name            string   `json:"name,omitempty"`
+	Project         string   `json:"project,omitempty"`
 	Kind            string   `json:"kind,omitempty"` // command (default), agent or chat
 	Command         []string `json:"command,omitempty"`
 	Prompt          string   `json:"prompt,omitempty"`
@@ -162,8 +170,95 @@ type StandingOrder struct {
 	At              string   `json:"at,omitempty"` // "05:00": once a day from this local time (instead of the interval)
 	Priority        int      `json:"priority"`     // negative = after everything else
 	Enabled         bool     `json:"enabled"`
-	Goal            string   `json:"goal,omitempty"`  // what it's working towards, e.g. "sort the whole inbox"
+	Goal            string   `json:"goal,omitempty"`  // what it's working towards, e.g. "label every photo"
 	Share           float64  `json:"share,omitempty"` // weight in the fair share of machine time (default 1)
+
+	Problem string `json:"-"` // why a chore couldn't be read (set by Orders)
+}
+
+// ChoreManifest is the "chore" block of a chore project's
+// .machinefriends.json: everything the worker needs to run it, kept with
+// the chore's code instead of in your config.
+//
+//	{"cloud": "never",
+//	 "chore": {"name": "photo-labels", "command": ["python3", "chore.py", "tick"],
+//	           "interval_minutes": 30, "priority": -5, "goal": "label every photo"}}
+type ChoreManifest struct {
+	Name            string   `json:"name"`
+	Command         []string `json:"command"`
+	IntervalMinutes float64  `json:"interval_minutes"`
+	At              string   `json:"at,omitempty"`
+	Priority        int      `json:"priority"`
+	Goal            string   `json:"goal,omitempty"`
+	Share           float64  `json:"share,omitempty"`
+}
+
+// ReadChore reads the chore manifest in dir/.machinefriends.json.
+func ReadChore(dir string) (ChoreManifest, error) {
+	var pc struct {
+		Chore *ChoreManifest `json:"chore"`
+	}
+	path := filepath.Join(ExpandHome(dir), ".machinefriends.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ChoreManifest{}, fmt.Errorf("no %s", path)
+	}
+	if err := json.Unmarshal(data, &pc); err != nil {
+		return ChoreManifest{}, fmt.Errorf("%s: %w", path, err)
+	}
+	if pc.Chore == nil || len(pc.Chore.Command) == 0 {
+		return ChoreManifest{}, fmt.Errorf("%s has no \"chore\" block with a command", path)
+	}
+	m := *pc.Chore
+	if m.Name == "" {
+		m.Name = filepath.Base(ExpandHome(dir))
+	}
+	return m, nil
+}
+
+// Orders are the standing orders with chores read from their manifests;
+// what the config says (enabled, or an override such as a priority or
+// interval) wins over the manifest. A chore that can't be read is kept,
+// disabled, with its Problem set.
+func (c Config) Orders() []StandingOrder {
+	out := make([]StandingOrder, 0, len(c.Standing))
+	for _, o := range c.Standing {
+		if o.Chore == "" {
+			out = append(out, o)
+			continue
+		}
+		m, err := ReadChore(o.Chore)
+		r := o
+		r.Project = o.Chore
+		if err != nil {
+			if r.Name == "" {
+				r.Name = filepath.Base(ExpandHome(o.Chore))
+			}
+			r.Enabled, r.Problem = false, err.Error()
+			out = append(out, r)
+			continue
+		}
+		if r.Name == "" {
+			r.Name = m.Name
+		}
+		if len(r.Command) == 0 {
+			r.Command = m.Command
+		}
+		if r.IntervalMinutes == 0 && r.At == "" {
+			r.IntervalMinutes, r.At = m.IntervalMinutes, m.At
+		}
+		if r.Priority == 0 {
+			r.Priority = m.Priority
+		}
+		if r.Goal == "" {
+			r.Goal = m.Goal
+		}
+		if r.Share == 0 {
+			r.Share = m.Share
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // ExpandHome turns a leading ~ into the home folder.

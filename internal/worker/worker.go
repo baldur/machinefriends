@@ -70,6 +70,8 @@ type Worker struct {
 	Used    map[string]bool // local models this worker loaded
 	log     *os.File
 	started time.Time
+
+	lastSample time.Time // machine samples for `machinefriends usage`
 }
 
 func (w *Worker) logf(format string, args ...any) {
@@ -112,6 +114,7 @@ func RunWorker(once bool) error {
 		machine := SampleMachine(cfg.Busy)
 		started := w.schedule(cfg, machine)
 		w.saveState(cfg, machine)
+		w.recordSample(machine)
 		if once && started == 0 && len(w.Running) == 0 {
 			w.logf("nothing left to do")
 			return nil
@@ -308,7 +311,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 			continue
 		}
 		if t.Kind == queue.KindCommand {
-			// The command may run its own model (nightshift checks that no
+			// The command may run its own model (and may check that no
 			// other model is loaded), so make room first.
 			w.unloadModels("before " + t.Title)
 		}
@@ -614,7 +617,7 @@ func MachineTime(cfg config.Config, tasks []*queue.Task, from, to time.Time) map
 
 func shares(cfg config.Config) map[string]float64 {
 	out := map[string]float64{}
-	for _, o := range cfg.Standing {
+	for _, o := range cfg.Orders() {
 		if o.Share > 0 {
 			out["standing:"+o.Name] = o.Share
 		}
@@ -648,7 +651,7 @@ func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share ma
 
 func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 	added := 0
-	for _, o := range cfg.Standing {
+	for _, o := range cfg.Orders() {
 		if !o.Enabled || o.Name == "" {
 			continue
 		}

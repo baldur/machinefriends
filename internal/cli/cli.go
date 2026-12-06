@@ -40,6 +40,8 @@ var Subcommands = map[string]func(args []string) error{
 	"discard":     Discard,
 	"status":      Status,
 	"spend":       Spend,
+	"usage":       UsageCmd,
+	"chore":       Chore,
 	"worker":      cliWorker,
 	"run-task":    cliRunTask,
 }
@@ -58,7 +60,7 @@ const QueueHelp = `work queue:
                          follows --, when the machine is free)
       --input PATH       a file or folder for a data task (copied; repeatable)
       --schema S         per-item result fields for a data task, e.g.
-                         'label=kayak|canoe|sup|none,people=number' or JSON
+                         'label=cat|dog|bird|none,people=number' or JSON
       --after ID         start from the branch of an earlier task
       --rigor LEVEL      standard (default: understand, confirm, execute, evaluate),
                          quick (no confirm step) or thorough (a second evaluator
@@ -88,7 +90,14 @@ const QueueHelp = `work queue:
   machinefriends discard ID              throw a task's branch away
   machinefriends status                  worker, machine, budget and queue at a glance
   machinefriends spend                   cloud spending
-  machinefriends worker [--once]         run the scheduler (keep it running in a terminal)
+  machinefriends usage [--since 24h]     how well the Mac was used: free time worked, GPU,
+                                         memory, tokens, estimated memory bandwidth
+  machinefriends worker install          run the worker in the background from now on and at login
+  machinefriends worker [--once]         run the worker in this terminal instead
+  machinefriends worker restart|uninstall
+  machinefriends chore add PATH          run a chore (a project with a "chore" block in its
+                                         .machinefriends.json) as a standing order
+  machinefriends chore [list|on|off|remove NAME]
 `
 
 func Submit(args []string) error {
@@ -778,7 +787,7 @@ func StatusText() string {
 	if alive {
 		fmt.Fprintf(&b, "worker: %srunning%s (pid %d, since %s), %d task(s) in progress\n", ui.ColorGreen, ui.ColorReset, st.PID, st.Started.Format("15:04"), len(st.Running))
 	} else {
-		fmt.Fprintf(&b, "worker: %snot running%s — start it with `machinefriends worker`\n", ui.ColorYellow, ui.ColorReset)
+		fmt.Fprintf(&b, "worker: %snot running%s — start it with `machinefriends worker install`\n", ui.ColorYellow, ui.ColorReset)
 	}
 	m := worker.SampleMachine(cfg.Busy)
 	color := ui.ColorGreen
@@ -803,7 +812,39 @@ func StatusText() string {
 	}
 	fmt.Fprintf(&b, "queue: %s\n", strings.Join(parts, ", "))
 	b.WriteString(standingText(cfg, tasks, time.Now()))
+	now := time.Now()
+	b.WriteString(worker.UsageLine(usageSince(now.Add(-24*time.Hour), now)) + "\n")
 	return b.String()
+}
+
+func usageSince(from, to time.Time) worker.Usage {
+	mem, _ := strconv.ParseInt(strings.TrimSpace(sysctl("hw.memsize")), 10, 64)
+	return worker.ComputeUsage(worker.ReadSamples(from, to), llm.ReadTokens(from, to), llm.WeightSizes(), from, to, mem)
+}
+
+func sysctl(name string) string {
+	out, _ := exec.Command("sysctl", "-n", name).Output()
+	return string(out)
+}
+
+// UsageCmd reports how well MachineFriends used the Mac: of the time it was
+// free, how much was spent working and how hard (GPU, memory, tokens).
+func UsageCmd(args []string) error {
+	since := 24 * time.Hour
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--since" && i+1 < len(args) {
+			d, err := parseSince(args[i+1])
+			if err != nil {
+				return err
+			}
+			since = d
+			i++
+		}
+	}
+	cfg, _ := config.Load()
+	now := time.Now()
+	ui.Say("%s", worker.UsageReport(cfg, usageSince(now.Add(-since), now), strings.TrimSpace(sysctl("machdep.cpu.brand_string"))))
+	return nil
 }
 
 // standingText shows each standing order's goal and progress, how its last
@@ -815,7 +856,7 @@ func standingText(cfg config.Config, tasks []*queue.Task, now time.Time) string 
 	for _, d := range used {
 		total += d
 	}
-	for _, o := range cfg.Standing {
+	for _, o := range cfg.Orders() {
 		state := "off"
 		if o.Enabled {
 			state = fmt.Sprintf("every %.0f min", o.IntervalMinutes)
@@ -824,6 +865,9 @@ func standingText(cfg config.Config, tasks []*queue.Task, now time.Time) string 
 			}
 		}
 		fmt.Fprintf(&b, "standing order %s: %s (%s)\n", o.Name, state, o.Project)
+		if o.Problem != "" {
+			fmt.Fprintf(&b, "  can't run: %s\n", o.Problem)
+		}
 		group := "standing:" + o.Name
 		var last, backlog *queue.Task
 		for _, t := range tasks {
@@ -895,11 +939,6 @@ func Spend(args []string) error {
 		ui.Say("  %-46s %s%s\n", m, llm.FormatUSD(c), est)
 	}
 	return nil
-}
-
-func cliWorker(args []string) error {
-	once := len(args) > 0 && args[0] == "--once"
-	return worker.RunWorker(once)
 }
 
 func cliRunTask(args []string) error {

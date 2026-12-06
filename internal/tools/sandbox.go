@@ -10,8 +10,8 @@ import (
 )
 
 // Sandbox limits what commands run by an unattended task can do, using
-// macOS's sandbox-exec (the same mechanism nightshift uses). A task's tests
-// run code a model wrote, so without it they could do anything the user can.
+// macOS's sandbox-exec. A task's tests run code a model wrote, so without
+// it they could do anything the user can.
 //
 // With a sandbox, commands may write only to the listed folders, can't read
 // the listed private places (keys, credentials, browser data, other tasks),

@@ -64,6 +64,7 @@ func init() {
 		"discard":     {"/discard ID", "throw a task's branch away", queueCmd(cli.Discard)},
 		"status":      {"/status", "worker, machine, cloud budget and queue", queueCmd(cli.Status)},
 		"spend":       {"/spend", "cloud spending", queueCmd(cli.Spend)},
+		"usage":       {"/usage [--since 7d]", "how well the Mac was used: free time worked, GPU, memory, tokens", queueCmd(cli.UsageCmd)},
 	}
 }
 

@@ -360,8 +360,8 @@ func copyInputs(t *queue.Task, paths []string) (int, error) {
 	return n, nil
 }
 
-// parseSchema reads --schema: JSON ({"label": "kayak|canoe|none"}) or
-// name=spec pairs separated by commas (label=kayak|canoe|none,count=number).
+// parseSchema reads --schema: JSON ({"label": "cat|dog|none"}) or
+// name=spec pairs separated by commas (label=cat|dog|none,count=number).
 func parseSchema(s string) (map[string]string, error) {
 	out := map[string]string{}
 	if strings.HasPrefix(strings.TrimSpace(s), "{") {

@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -77,8 +78,8 @@ func TestExitCodesAndEnvelope(t *testing.T) {
 }
 
 func TestParseSchema(t *testing.T) {
-	s, err := parseSchema("label=kayak|canoe|none, people=number")
-	if err != nil || s["label"] != "kayak|canoe|none" || s["people"] != "number" {
+	s, err := parseSchema("label=cat|dog|none, people=number")
+	if err != nil || s["label"] != "cat|dog|none" || s["people"] != "number" {
 		t.Errorf("got %v %v", s, err)
 	}
 	if s, err := parseSchema(`{"label": "a|b"}`); err != nil || s["label"] != "a|b" {
@@ -207,17 +208,80 @@ func TestApplyHandsDataResultsToTheProject(t *testing.T) {
 func TestStandingTextShowsGoalsAndShares(t *testing.T) {
 	cfg := testkit.Home(t)
 	now := time.Now()
-	cfg.Standing = []config.StandingOrder{{Name: "gmail", Project: "/x", IntervalMinutes: 30, Enabled: true, Goal: "sort the whole inbox"}}
+	cfg.Standing = []config.StandingOrder{{Name: "photos", Project: "/x", IntervalMinutes: 30, Enabled: true, Goal: "label every photo"}}
 	tasks := []*queue.Task{
-		{Group: "standing:gmail", Source: "standing:gmail", Status: queue.StatusDone, Updated: now.Add(-time.Hour), Result: "submitted 60 emails",
-			Backlog: &queue.Backlog{Remaining: 30000, Done: 10000, Unit: "emails"},
+		{Group: "standing:photos", Source: "standing:photos", Status: queue.StatusDone, Updated: now.Add(-time.Hour), Result: "submitted 60 photos",
+			Backlog:  &queue.Backlog{Remaining: 30000, Done: 10000, Unit: "photos"},
 			Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-3 * time.Hour), Ended: now.Add(-2 * time.Hour)}}},
 		{Project: "/p/app", Status: queue.StatusDone, Updated: now, Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-time.Hour), Ended: now}}},
 	}
 	got := standingText(cfg, tasks, now)
-	for _, want := range []string{"sort the whole inbox: 30000 emails left (25% done)", "submitted 60 emails", "gmail 1h0m0s (50%)", "app 1h0m0s (50%)"} {
+	for _, want := range []string{"label every photo: 30000 photos left (25% done)", "submitted 60 photos", "photos 1h0m0s (50%)", "app 1h0m0s (50%)"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
+	}
+}
+
+func TestChoresDescribeThemselves(t *testing.T) {
+	testkit.Home(t)
+	dir := t.TempDir()
+	manifest := `{"cloud": "never", "chore": {"name": "photo-labels", "command": ["python3", "chore.py", "tick"],
+		"interval_minutes": 45, "priority": -5, "goal": "label every photo"}}`
+	os.WriteFile(filepath.Join(dir, ".machinefriends.json"), []byte(manifest), 0644)
+	if err := Chore([]string{"add", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Chore([]string{"add", dir}); err == nil {
+		t.Error("the same chore twice")
+	}
+	cfg, _ := config.Load()
+	if len(cfg.Standing) != 1 || cfg.Standing[0].Chore == "" || len(cfg.Standing[0].Command) != 0 {
+		t.Fatalf("config keeps only the path: %+v", cfg.Standing)
+	}
+	o := cfg.Orders()[0]
+	if o.Name != "photo-labels" || o.Project != cfg.Standing[0].Chore || o.IntervalMinutes != 45 || o.Priority != -5 ||
+		o.Goal != "label every photo" || !o.Enabled || strings.Join(o.Command, " ") != "python3 chore.py tick" {
+		t.Errorf("the manifest fills in the order: %+v", o)
+	}
+	cfg.Standing[0].Priority = -1 // the config overrides the manifest
+	if cfg.Orders()[0].Priority != -1 {
+		t.Error("config wins over the manifest")
+	}
+	if err := Chore([]string{"off", "photo-labels"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = config.Load()
+	if cfg.Orders()[0].Enabled {
+		t.Error("off turns it off")
+	}
+	os.Remove(filepath.Join(dir, ".machinefriends.json"))
+	if o := cfg.Orders()[0]; o.Enabled || !strings.Contains(o.Problem, ".machinefriends.json") {
+		t.Errorf("a chore that can't be read is off, with the reason: %+v", o)
+	}
+	if err := Chore([]string{"add", t.TempDir()}); err == nil || !strings.Contains(err.Error(), "no ") {
+		t.Errorf("a folder without a manifest isn't a chore: %v", err)
+	}
+	if err := Chore([]string{"remove", "photo-labels"}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, _ = config.Load(); len(cfg.Standing) != 0 {
+		t.Error("remove takes it out of the config")
+	}
+}
+
+func TestLaunchAgentRunsTheInstalledWorker(t *testing.T) {
+	p := launchAgent("/opt/tools/bin/machinefriends", "/Users/someone", "/Users/someone/.machinefriends")
+	for _, want := range []string{"<string>/opt/tools/bin/machinefriends</string>\n\t\t<string>worker</string>",
+		"/opt/tools/bin:/opt/homebrew/bin", "<key>KeepAlive</key>\n\t<true/>", "/Users/someone/.machinefriends/worker.out.log",
+		"<string>com.machinefriends.worker</string>"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("missing %q in\n%s", want, p)
+		}
+	}
+	f := filepath.Join(t.TempDir(), "a.plist")
+	os.WriteFile(f, []byte(p), 0644)
+	if out, err := exec.Command("plutil", "-lint", f).CombinedOutput(); err != nil {
+		t.Errorf("not a valid plist: %s", out)
 	}
 }

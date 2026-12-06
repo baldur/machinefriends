@@ -2,11 +2,12 @@
 
 Notes for anyone changing this code, people and coding assistants alike.
 
-MachineFriends is a REPL for local and cloud models plus a work queue. A
-session has slots; each slot (an Agent) is a model with its own settings, mode
-(chat or agent) and history. The REPL only talks: it never changes files. Work
-that changes files is a queued task, done by the worker in a git worktree and
-left on a branch for review.
+MachineFriends is a background worker that keeps a Mac busy with queued
+work on local models (and optionally cloud ones), plus a REPL for trying
+models. Work that changes files is a queued task, done by the worker in a
+git worktree and left on a branch for review. In the REPL a session has
+slots; each slot (an Agent) is a model with its own settings, mode (chat or
+agent) and history. The REPL only talks: it never changes files.
 
 ## Layout
 
@@ -37,10 +38,15 @@ Packages, lowest first (a package only imports the ones above it):
   guide's reference text and /ask
 - internal/testkit: test helpers (fake Ollama, capture UI, temp MF_HOME, git repo)
 - main.go: calls repl.Main; docs/docs.go embeds docs/*.md for the guide
-- docs/chores.md: recurring work on the person's own things (the seam:
-  gather, data task, apply)
-- docs/worklist.md: the queue; docs/nightshift.md and
-  docs/paddlesnitch-setup.md: nightshift on MachineFriends
+- docs/worklist.md: the worker and the queue (the main documentation);
+  docs/chores.md: recurring work on the person's own things (chore
+  manifests, the seam: gather, data task, collect or apply)
+- examples/chores/folder-labels: a complete small chore, the template for
+  new ones
+
+MachineFriends is a general tool for macOS on Apple Silicon. Keep anything
+about one person's setup (their projects, chores, paths) out of this
+repository: chores live in their own projects and describe themselves.
 
 ## Conventions
 

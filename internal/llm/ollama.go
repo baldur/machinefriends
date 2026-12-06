@@ -202,6 +202,7 @@ func chat(ctx context.Context, req ChatRequest, onToken func(string)) (Message, 
 		return Message{}, stats, fmt.Errorf("ollama: reading response: %w", err)
 	}
 	reply.Content = full.String()
+	recordTokens(req.Model, stats)
 	return reply, stats, nil
 }
 

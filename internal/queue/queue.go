@@ -39,7 +39,7 @@ const (
 const (
 	KindAgent   = "agent"   // coding work in a git worktree of the project
 	KindChat    = "chat"    // a question; the answer is the result
-	KindCommand = "command" // run a command (e.g. a nightshift job) when the machine is free
+	KindCommand = "command" // run a command (e.g. a chore's tick) when the machine is free
 	KindData    = "data"    // work on input files (text or images); results are files
 )
 
@@ -123,7 +123,7 @@ type Task struct {
 	Children    []string  `json:"children,omitempty"`
 	Group       string    `json:"group,omitempty"`    // same prompt sent to several models
 	After       string    `json:"after,omitempty"`    // a task that must finish first; its branch is this task's base
-	Source      string    `json:"source,omitempty"`   // whose work it is, for fair shares: "standing:gmail"; empty means its project
+	Source      string    `json:"source,omitempty"`   // whose work it is, for fair shares: "standing:photos"; empty means its project
 	WaitFor     string    `json:"wait_for,omitempty"` // don't start before this task has finished, however it ended
 	Backlog     *Backlog  `json:"backlog,omitempty"`  // what a command reported is left of its work
 	Next        string    `json:"next,omitempty"`     // a command's request to its standing order: "now", or a task ID to run after
@@ -194,7 +194,7 @@ func (t *Task) Cost() float64 {
 type Backlog struct {
 	Remaining int    `json:"remaining"`
 	Done      int    `json:"done,omitempty"`
-	Unit      string `json:"unit,omitempty"` // "emails", "files"
+	Unit      string `json:"unit,omitempty"` // "photos", "files"
 }
 
 // SourceOf names whose work a task is: its Source, or else its project.

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	version     = "0.10.0"
+	version     = "0.12.0"
 	historyFile = config.StateDir + "/repl_history"
 )
 

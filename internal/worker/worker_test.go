@@ -539,11 +539,11 @@ func TestCommandsReportTheirOwnVerdict(t *testing.T) {
 	if silent.Verdict != queue.VerdictUncertain || silent.Confidence > 0.5 {
 		t.Errorf("exiting 0 alone isn't proof of work: %s %.2f", silent.Verdict, silent.Confidence)
 	}
-	script := `printf '{"verdict":"accepted","confidence":0.8,"summary":"labelled 40 emails","evidence":["40 of 40 items"]}' > "$MF_REPORT"`
+	script := `printf '{"verdict":"accepted","confidence":0.8,"summary":"labelled 40 photos","evidence":["40 of 40 items"]}' > "$MF_REPORT"`
 	got, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "report",
 		Command: []string{"sh", "-c", script}}, "unused")
 	if got.Status != queue.StatusDone || got.Verdict != queue.VerdictAccepted || got.Confidence != 0.8 ||
-		got.Result != "labelled 40 emails" || !strings.Contains(strings.Join(got.Evidence, " "), "40 of 40") {
+		got.Result != "labelled 40 photos" || !strings.Contains(strings.Join(got.Evidence, " "), "40 of 40") {
 		t.Errorf("the command's report should be the verdict: %+v", got)
 	}
 	bad, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "report",
@@ -560,13 +560,13 @@ func TestFairShareWithinAPriority(t *testing.T) {
 			{Model: "command", Started: now.Add(-d - time.Minute), Ended: now.Add(-time.Minute)}}}
 	}
 	cfg := config.Config{}
-	used := MachineTime(cfg, []*queue.Task{ran("standing:nightshift", 50*time.Minute), ran("standing:gmail", 5*time.Minute),
-		{Source: "standing:gmail", Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-48 * time.Hour), Ended: now.Add(-47 * time.Hour)}}}}, now.Add(-24*time.Hour), now)
-	if used["standing:nightshift"] != 50*time.Minute || used["standing:gmail"] != 5*time.Minute {
+	used := MachineTime(cfg, []*queue.Task{ran("standing:nightly", 50*time.Minute), ran("standing:photos", 5*time.Minute),
+		{Source: "standing:photos", Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-48 * time.Hour), Ended: now.Add(-47 * time.Hour)}}}}, now.Add(-24*time.Hour), now)
+	if used["standing:nightly"] != 50*time.Minute || used["standing:photos"] != 5*time.Minute {
 		t.Fatalf("only the last day counts: %v", used)
 	}
-	night := &queue.Task{ID: "n", Source: "standing:nightshift", Priority: -5, Created: now.Add(-time.Hour)}
-	mail := &queue.Task{ID: "g", Source: "standing:gmail", Priority: -5, Created: now}
+	night := &queue.Task{ID: "n", Source: "standing:nightly", Priority: -5, Created: now.Add(-time.Hour)}
+	mail := &queue.Task{ID: "g", Source: "standing:photos", Priority: -5, Created: now}
 	mine := &queue.Task{ID: "m", Project: "/p", Priority: 0, Created: now}
 	fresh := &queue.Task{ID: "s", Source: "standing:s3", Priority: -5, Created: now}
 	w := []*queue.Task{night, mail, mine, fresh}
@@ -575,7 +575,7 @@ func TestFairShareWithinAPriority(t *testing.T) {
 		t.Errorf("priority first, then the source with the least machine time: %s", got)
 	}
 	w = []*queue.Task{night, mail}
-	orderWaiting(w, used, map[string]float64{"standing:nightshift": 20})
+	orderWaiting(w, used, map[string]float64{"standing:nightly": 20})
 	if w[0].ID != "n" {
 		t.Error("a larger share earns more of the time")
 	}
@@ -583,15 +583,15 @@ func TestFairShareWithinAPriority(t *testing.T) {
 
 func TestStandingOrdersChainOnRequest(t *testing.T) {
 	cfg := testkit.Home(t)
-	cfg.Standing = []config.StandingOrder{{Name: "gmail", Project: t.TempDir(), Command: []string{"true"}, IntervalMinutes: 30, Priority: -5, Enabled: true}}
+	cfg.Standing = []config.StandingOrder{{Name: "photos", Project: t.TempDir(), Command: []string{"true"}, IntervalMinutes: 30, Priority: -5, Enabled: true}}
 	w := &Worker{Running: map[string]*RunningTask{}, Used: map[string]bool{}}
 	w.enqueueStanding(cfg, nil)
 	tasks, _ := queue.List()
 	tick := tasks[0]
-	if tick.Source != "standing:gmail" {
+	if tick.Source != "standing:photos" {
 		t.Errorf("a tick's source is its order: %q", tick.Source)
 	}
-	batch := &queue.Task{Title: "sort 60 emails", Project: tick.Project, Kind: queue.KindData, Source: tick.Source, Priority: -5}
+	batch := &queue.Task{Title: "sort 60 photos", Project: tick.Project, Kind: queue.KindData, Source: tick.Source, Priority: -5}
 	queue.Add(batch)
 	queue.Update(tick.ID, func(t *queue.Task) error { t.Status, t.Next = queue.StatusDone, batch.ID; return nil })
 	tasks, _ = queue.List()
@@ -603,7 +603,7 @@ func TestStandingOrdersChainOnRequest(t *testing.T) {
 	var next *queue.Task
 	for _, x := range tasks {
 		byID[x.ID] = x
-		if x.Group == "standing:gmail" && x.ID != tick.ID {
+		if x.Group == "standing:photos" && x.ID != tick.ID {
 			next = x
 		}
 	}
@@ -624,13 +624,13 @@ func TestStandingOrdersChainOnRequest(t *testing.T) {
 
 func TestCommandsReportBacklogAndPassTheirSourceOn(t *testing.T) {
 	dir := t.TempDir()
-	script := `printf '{"verdict":"accepted","confidence":0.9,"summary":"%s %s","remaining":38000,"done":2000,"unit":"emails","next":"now"}' "$MF_SOURCE" "$MF_PRIORITY" > "$MF_REPORT"`
-	got, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "tick", Source: "standing:gmail", Priority: -5,
+	script := `printf '{"verdict":"accepted","confidence":0.9,"summary":"%s %s","remaining":38000,"done":2000,"unit":"photos","next":"now"}' "$MF_SOURCE" "$MF_PRIORITY" > "$MF_REPORT"`
+	got, _ := runQueued(t, &queue.Task{Kind: queue.KindCommand, Project: dir, Prompt: "tick", Source: "standing:photos", Priority: -5,
 		Command: []string{"sh", "-c", script}}, "unused")
-	if got.Result != "standing:gmail -5" {
+	if got.Result != "standing:photos -5" {
 		t.Errorf("the command sees its source and priority: %q", got.Result)
 	}
-	if got.Backlog == nil || got.Backlog.Remaining != 38000 || got.Backlog.Done != 2000 || got.Backlog.Unit != "emails" || got.Next != "now" {
+	if got.Backlog == nil || got.Backlog.Remaining != 38000 || got.Backlog.Done != 2000 || got.Backlog.Unit != "photos" || got.Next != "now" {
 		t.Errorf("backlog and next are recorded: %+v %q", got.Backlog, got.Next)
 	}
 }

@@ -1,0 +1,10 @@
+{
+  "cloud": "never",
+  "chore": {
+    "name": "folder-labels",
+    "command": ["python3", "chore.py", "tick"],
+    "interval_minutes": 60,
+    "priority": -5,
+    "goal": "label every file in the folder"
+  }
+}

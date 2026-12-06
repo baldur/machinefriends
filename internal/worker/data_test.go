@@ -135,16 +135,16 @@ func TestImageItemsGoToAVisionModel(t *testing.T) {
 }
 
 func TestCheckItem(t *testing.T) {
-	fields := map[string]string{"label": "kayak|canoe|sup|none", "people": "number", "note": "a short description"}
-	got, problem := checkItem(`sure: {"label":"Kayak","people":2,"note":"red"}`, fields)
-	if problem != "" || got["label"] != "kayak" || got["people"] != "2" {
+	fields := map[string]string{"label": "cat|dog|bird|none", "people": "number", "note": "a short description"}
+	got, problem := checkItem(`sure: {"label":"Cat","people":2,"note":"red"}`, fields)
+	if problem != "" || got["label"] != "cat" || got["people"] != "2" {
 		t.Errorf("got %v %q", got, problem)
 	}
 	for reply, want := range map[string]string{
-		`{"label":"boat","people":1,"note":"x"}`:    "must be one of",
-		`{"label":"sup","people":"lots","note":""}`: "must be a number",
-		`{"label":"sup","note":""}`:                 "missing field",
-		`no json here`:                              "not a JSON object",
+		`{"label":"boat","people":1,"note":"x"}`:     "must be one of",
+		`{"label":"bird","people":"lots","note":""}`: "must be a number",
+		`{"label":"bird","note":""}`:                 "missing field",
+		`no json here`:                               "not a JSON object",
 	} {
 		if _, p := checkItem(reply, fields); !strings.Contains(p, want) {
 			t.Errorf("%s: problem %q, want %q", reply, p, want)

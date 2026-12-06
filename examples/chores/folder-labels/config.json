@@ -1,0 +1,10 @@
+{
+  "folder": "~/Pictures/to-sort",
+  "batch": 20,
+  "labels": {
+    "people": "photos where people are the subject",
+    "places": "landscapes, buildings, travel",
+    "documents": "receipts, screenshots, scans, slides",
+    "other": "anything else"
+  }
+}

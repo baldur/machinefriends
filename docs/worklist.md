@@ -1,16 +1,12 @@
-# The worklist
+# The worker and the worklist
 
-MachineFriends has two halves:
-
-- **The REPL** (`machinefriends`): you talk to one or more models side by side,
-  with their settings and context use visible. That's for poking at models; it
-  never changes your files. A message to a slot in agent mode is queued as a
-  task (pinned to that slot's model) instead, and `/ask` answers questions
-  about all of this (including this page).
-- **The worklist**: any project on this Mac can hand MachineFriends a task. A
-  background **worker** decides when and where each task runs: on a local model
-  when the Mac is free, on a cloud model (Amazon Bedrock) when it isn't and the
-  queue backs up, or on a stronger model when a task turns out to be too hard.
+Any project on this Mac can hand MachineFriends a task. A background
+**worker** decides when and where each task runs: on a local model when the
+Mac is free, on a cloud model (Amazon Bedrock, optional) when it isn't and
+the queue backs up, or on a stronger model when a task turns out to be too
+hard. The worker is the heart of MachineFriends; the REPL (`machinefriends`)
+is for trying models and asking the guide (`/ask`) about all of this,
+including this page.
 
 ```
  project ──submit──► queue ──► worker ──► local model  (Mac free)
@@ -23,9 +19,9 @@ MachineFriends has two halves:
 ## Quick start
 
 ```sh
-machinefriends worker                 # in a terminal tab; leave it running
+machinefriends worker install         # the worker runs in the background from now on
 
-cd ~/Documents/Code/some-project
+cd ~/code/my-app
 machinefriends submit "Add a --dry-run flag to the sync command, with a test"
 machinefriends queue                  # or ctrl-w inside machinefriends
 machinefriends show <id>              # attempts, result, diff summary
@@ -187,6 +183,32 @@ paused conversation resumes on whichever model picks it up next.
 
 Your own chats in the REPL are never paused: the rules apply to queued work only.
 
+### How well the Mac is used
+
+The point of the worker is to keep the Mac busy whenever you aren't. Every
+30 seconds it records whether the Mac was free, what was running, GPU and CPU
+load, memory in use and the models Ollama has loaded
+(`~/.machinefriends/metrics/machine-DATE.jsonl`), and every local model call
+logs its tokens and timings (`tokens-DATE.jsonl`). `machinefriends usage
+[--since 7d]` (or `/usage`) adds it up:
+
+```
+  Mac free for local work 9.5 h; MachineFriends used 6.1 h of it (64%)
+  free but idle 3.4 h: nothing queued 2.9 h, tasks waiting but unable to start 0.5 h
+  busy 14.5 h: you're using the computer 12.0 h, ...
+  while working: GPU 71%, CPU 23%, memory in use 62%, models holding 38 of 137 GB
+  local models: 1.2M tokens generated at 42 tok/s, 3.4M prompt tokens read at 900 tok/s
+  memory read while generating ≈ 210 GB/s of the M4 Max's 546 GB/s (38%); an estimate
+  room for more: the Mac sat free with nothing to do for 2.9 h
+```
+
+Memory bandwidth can't be measured without root, so it's estimated:
+generating a token reads roughly all of a model's weights, so tokens/s ×
+weights size ≈ bytes/s. Known Apple chips have their peak filled in; for a
+newer one set `worker.memory_bandwidth_gbs`. "Nothing queued" is the number
+to watch: free time with no work is time to give it more. `status` shows a
+one-line summary of the last 24 hours.
+
 ## Models, strength and cost
 
 `~/.machinefriends/config.json` (written with defaults on first use) lists the
@@ -232,7 +254,7 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
 - **Cloud use**: allowed by default (`default_cloud: "allow"`). Keep a task on
   this Mac with `submit --local-only`, or a whole project with
   `.machinefriends.json`: `{"cloud": "never"}`. Command tasks never go to the
-  cloud. *Projects with private data (like paddlesnitch's footage) should set
+  cloud. *Projects with private data (camera footage, mail, documents) should set
   `"cloud": "never"`.*
 - **Commands**: unattended tasks may only run a short list of safe commands
   (`go test`, `go build`, `go vet`, `ls`, `cat`, `git status`, `git diff`…),
@@ -252,8 +274,8 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   tasks; and they can't reach the network beyond this machine, unless the
   project says `"network": true` in `.machinefriends.json` (e.g. to download
   dependencies). MachineFriends' own work (model calls, git commits) runs
-  outside the sandbox. Command tasks (like nightshift, which sandboxes itself)
-  are not sandboxed: they are commands you chose.
+  outside the sandbox. Command tasks (standing orders and chores) are not
+  sandboxed: they are commands you chose.
 - **Data tasks** send their input files to the model that does the work: keep
   private files on this Mac with `--local-only`.
 - **Budget**: parallel cloud tasks check the budget independently, so a day can
@@ -277,19 +299,30 @@ tasks, with the results in `$MF_RESULTS` (see [chores.md](chores.md)).
 
 ## Standing orders
 
-Recurring work the worker queues by itself, e.g. nightshift (see
-[nightshift.md](nightshift.md)). In `config.json`:
+Recurring work the worker queues by itself. The usual kind is a **chore**:
+a project that describes itself in its own `.machinefriends.json`, added with
+one command (see [chores.md](chores.md)):
+
+```sh
+machinefriends chore add ~/code/my-chores/folder-labels
+machinefriends chore list            # also: chore on|off|remove NAME
+```
+
+That adds `{"chore": "~/code/my-chores/folder-labels", "name": "folder-labels", "enabled": true}` to
+`config.json`; the command, schedule and goal come from the chore's manifest
+(anything set in `config.json` overrides it). Any other command can be a
+standing order inline:
 
 ```json
 "standing": [
-  {"name": "nightshift", "project": "~/Documents/Code/paddlesnitch.com",
-   "command": ["bash", "-c", "NIGHT_RUN_MINUTES=50 bash <(git -C ~/Documents/Code/paddlesnitch.com show origin/main:scripts/night-shift/run.sh) --once"],
-   "interval_minutes": 10, "priority": -5, "enabled": true}
+  {"name": "nightly-report", "project": "~/code/my-app",
+   "command": ["./scripts/report.sh", "--quiet"],
+   "at": "05:00", "priority": -5, "enabled": true}
 ]
 ```
 
 A command task is stopped after `worker.task_minutes` (default 60), so keep
-the command shorter than that (here `NIGHT_RUN_MINUTES=50`).
+each run shorter than that and do long work in batches.
 
 A new task is queued when the previous one has finished and the interval has
 passed, or, with `"at": "05:00"` instead of an interval, once a day from that
@@ -300,18 +333,18 @@ A command that keeps running out of time stops after `worker.max_attempts`
 confidence; a command that knows what it did writes `$MF_REPORT`:
 
 ```json
-{"verdict": "accepted", "confidence": 0.9, "summary": "submitted 40 emails", "evidence": ["..."]}
+{"verdict": "accepted", "confidence": 0.9, "summary": "submitted 40 files", "evidence": ["..."]}
 ```
 
 The report can also say how much is left and when to run next:
 
 ```json
-{"verdict": "accepted", "confidence": 0.9, "summary": "submitted 60 emails as 1206-1530-ab12",
- "remaining": 38412, "done": 1588, "unit": "emails", "next": "1206-1530-ab12"}
+{"verdict": "accepted", "confidence": 0.9, "summary": "submitted 20 files as 1206-1530-ab12",
+ "remaining": 3841, "done": 160, "unit": "files", "next": "1206-1530-ab12"}
 ```
 
 `remaining`/`done`/`unit` are the order's progress towards its `goal` (e.g.
-`"goal": "sort the whole inbox"`), shown by `status`. `next` is a task ID
+`"goal": "label every photo"`), shown by `status`. `next` is a task ID
 (queue the next run now, start it once that task has finished, however it
 ended) or `"now"`; without it, the order waits for its interval. Only a run
 that finished well can chain, so a failing command falls back to the interval.
@@ -323,11 +356,11 @@ things (mail, files, feeds) see [chores.md](chores.md).
 
 ### Sharing the Mac between kinds of work
 
-Every task has a source: its standing order (`standing:gmail`) or else its
+Every task has a source: its standing order (`standing:folder-labels`) or else its
 project. Higher priority goes first; within a priority, the source that has
 used the least machine time in the last 24 hours goes next, divided by its
 `share` (default 1; `"share": 2` gets twice the time). So a 50-minute
-nightshift run counts as 50 minutes, a chore that queues lots of small tasks
+run counts as 50 minutes, a chore that queues lots of small tasks
 can't crowd out the rest, and nothing waits forever behind one busy source.
 `status` lists each source's machine time over the last day.
 
@@ -338,8 +371,8 @@ is files:
 
 ```sh
 machinefriends submit --input ~/Pictures/trip \
-  --schema 'boat=kayak|canoe|sup|none,people=number' \
-  "For each photo, which kind of boat is in it and how many people"
+  --schema 'animal=cat|dog|bird|none,people=number' \
+  "For each photo, which animal is in it and how many people"
 machinefriends submit --input notes/ "Summarise these meeting notes as a list of decisions"
 ```
 
@@ -352,7 +385,7 @@ snapshot. The understand stage decides how the work is done:
   vision model; text files are sent as text. Each reply is checked against
   the fields and asked again once if it doesn't fit. Results go to
   `out/results.jsonl` and `out/results.csv` in the task's folder, and the
-  summary counts the values ("boat: kayak 80, canoe 40, none 92").
+  summary counts the values ("animal: cat 80, dog 40, none 92").
 - **whole**: one result from all the inputs together, in `out/result.md`.
 
 Evaluation of per-item results checks every item mechanically (all done,
@@ -409,18 +442,26 @@ with a branch per model to diff.
 
 ## Running the worker all the time
 
-A LaunchAgent starts the worker at login, in the background, and restarts it
-if it stops: `~/Library/LaunchAgents/com.machinefriends.worker.plist` runs
-`~/.local/bin/machinefriends worker` with Homebrew's tools on its `PATH`, and
-logs to `~/.machinefriends/worker.out.log` (its decisions still go to
+`machinefriends worker install` writes a LaunchAgent
+(`~/Library/LaunchAgents/com.machinefriends.worker.plist`) that starts the
+worker now and at every login, in the background, and restarts it if it
+stops. It runs the installed binary with Homebrew's tools on its `PATH`, and
+logs to `~/.machinefriends/worker.out.log` (its decisions go to
 `worker.log`). Check on it from anywhere with `machinefriends status` or
 `/status` in the REPL.
 
 ```sh
-launchctl kickstart -k gui/$(id -u)/com.machinefriends.worker   # restart, e.g. after a rebuild
-launchctl bootout gui/$(id -u)/com.machinefriends.worker        # stop until next login
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.machinefriends.worker.plist  # start again
+machinefriends worker restart        # e.g. after installing a new build
+machinefriends worker uninstall      # stop it and don't start at login
+machinefriends worker install --print  # show the LaunchAgent without installing it
+machinefriends worker                # or run it in a terminal instead
 ```
+
+The first time the worker opens a project in a protected folder
+(Documents, Desktop, Downloads), macOS asks whether "machinefriends" may
+access it, and the worker waits until you answer; allow it, or change it
+later in System Settings → Privacy & Security → Files and Folders. A rebuilt,
+unsigned binary may be asked again.
 
 Only one worker runs at a time. If you start `machinefriends worker` in a
 terminal, the background one waits (it retries every minute) and takes over

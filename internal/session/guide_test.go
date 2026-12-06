@@ -49,7 +49,7 @@ func TestGuideReadsFilesButNeverWrites(t *testing.T) {
 	if got := lastMessage(reqs[1]); !strings.Contains(got, "the plan is to use local-big") || !strings.Contains(got, "can only read") {
 		t.Errorf("second call should get the file and a refusal for write:\n%s", got)
 	}
-	if got := lastMessage(reqs[2]); !strings.Contains(got, "# The worklist") {
+	if got := lastMessage(reqs[2]); !strings.Contains(got, "# The worker and the worklist") {
 		t.Errorf("mf: paths should read MachineFriends' docs:\n%.200s", got)
 	}
 	out := c.Reply("main")

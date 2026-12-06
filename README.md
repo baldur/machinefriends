@@ -1,80 +1,102 @@
 # MachineFriends
 
-A terminal workbench for local models ([Ollama](https://ollama.com)), with
-Amazon Bedrock for when local isn't enough.
+Your Mac sits idle most of the day and all night. MachineFriends keeps it
+busy: a background worker runs queued work on local models
+([Ollama](https://ollama.com)) whenever you aren't using the machine, and
+steps aside the moment you are.
 
-It has two halves:
+**macOS on Apple Silicon only.** It reads the machine's state with macOS
+tools (`ioreg`, `pmset`, `vm_stat`, `sysctl`), sandboxes task commands with
+`sandbox-exec`, starts the worker with `launchd`, and is tuned for unified
+memory, where a 64–128 GB Mac can hold large models. None of it needs root.
+Amazon Bedrock is optional, for work that overflows or needs a stronger model.
 
-- **The REPL.** Talk to one or more models side by side. Each slot is a model
-  with its own settings, conversation and mode. Its settings, context use and
-  speed are always visible.
-  - Send the same message to several models, or to one model with different
-    parameters, and compare the replies.
-  - The first slot is a **guide**: it knows what MachineFriends is for and
-    how it works (commands, your config, the queue), and can read your
-    project's files to answer. Slots you add are plain chat;
-    `/mode main chat` makes the first one plain too.
-  - The REPL never changes your files. A message to a slot in agent mode
-    becomes a worklist task instead.
-- **The worklist.** Any project on the machine can queue a task. A background
-  worker decides when and where each task runs:
-  - **Local** when the Mac is free. It pauses when you're using the Mac, a
-    video editor is open, it's on battery or memory is short.
-  - **Cloud** when the queue backs up.
-  - **On a stronger model** when a task turns out too hard.
+macOS will ask once for some permissions, and they are worth knowing about:
+the worker needs access to your **Documents** folder (or Desktop,
+Downloads) if your projects live there, and a chore that drives an app
+(Mail, Photos) needs permission to control it. An unsigned build counts as
+a new app each time you rebuild, so the questions can come back after an
+update; signing your builds with your own certificate, or keeping projects
+in a folder like `~/code`, avoids that. The worker waits while a question
+is open, so `status` may show it as not running until you answer.
 
-  Each task goes through **understand → confirm → execute → evaluate**: one
-  model writes a contract for the task, a second agrees it is the task,
-  another does it, and an independent one judges the result (sending it back
-  or rejecting it when needed). Each role has its own sampling settings. The
-  task ends with a **verdict, a confidence and the evidence**, also as JSON
-  with exit codes (`submit --wait --json`), so a person or another agent can
-  act on it. Code results wait on a branch for your review; nothing is merged
-  for you.
+## What it does
 
-  Tasks aren't only code: attach files or folders (`--input`) and a task
-  works on them, for example labelling every photo with a vision model
-  (`--schema 'boat=kayak|canoe|none'`), with a second model's independent pass
-  and the agreement between them as evidence (`--rigor thorough`). Task
-  commands run in a macOS sandbox, and `calibration` shows how well the
-  confidence numbers matched your decisions.
+- **Runs work when the Mac is free.** Local tasks start when you've been away
+  from the keyboard for a few minutes (and the Mac is on power, has memory to
+  spare and no video editor or similar is open), and pause when you come
+  back.
+- **Takes any kind of task.** Code changes (done in a git worktree, left on a
+  branch for you to review), questions, and data tasks over files: label
+  every photo in a folder with a vision model, sort documents, extract
+  fields.
+- **Checks its own work.** Each task goes through *understand → confirm →
+  execute → evaluate*, with different models for doing and judging, and
+  ends with a verdict, a confidence and the evidence. `calibration` shows how
+  well those confidences matched your own decisions.
+- **Runs chores.** Recurring work on your own things (a mail inbox, a photo
+  library, a folder of scans) lives in its own small project with a
+  manifest; one command hands it to the worker, and it works through its
+  backlog a batch at a time, sharing the Mac fairly with everything else.
+- **Shows how well the Mac was used.** `machinefriends usage`: how much of
+  the free time was spent working, why it sat idle otherwise, GPU and memory
+  while working, tokens per second, and estimated memory bandwidth.
 
 ## Install
 
-Requires Go 1.26+, git and Ollama. Bedrock is optional and uses your AWS
-credentials.
+Requires macOS on Apple Silicon, Go 1.26+, git and Ollama with at least one
+model pulled. Bedrock is optional and uses your AWS credentials.
 
 ```sh
-go install github.com/baldur/machinefriends@latest
-# or, from a checkout:
-go build -o ~/.local/bin/machinefriends .
+go install github.com/baldur/machinefriends@latest   # or: go build -o ~/.local/bin/machinefriends .
+machinefriends worker install                        # run the worker now and at every login
+machinefriends status                                # is it running, is the Mac free, what's queued
 ```
 
-## Use
+## Give it work
 
 ```sh
-machinefriends                       # the REPL, in a project directory
+cd ~/code/my-app
+machinefriends submit "Add a --dry-run flag, with a test"     # a code task, reviewed before it lands
+machinefriends submit --input ~/Pictures/to-sort \
+  --schema 'scene=people|places|documents|other' "Label each photo"
+machinefriends queue                                           # what's waiting, running and done
+machinefriends apply <id>                                      # take a finished change (uncommitted)
+
+machinefriends chore add ~/code/my-chores/folder-labels        # recurring work (see docs/chores.md)
+machinefriends usage --since 7d                                # how busy it kept the Mac
+```
+
+Scripts and other agents can submit work too: `submit --wait --json` returns
+the verdict, confidence and evidence as JSON, with exit codes.
+
+## The REPL: try models, learn the tool
+
+`machinefriends` on its own opens a terminal workbench for trying models:
+put several side by side, send them the same prompt, compare settings, and
+see context use and speed as you go. The first slot is a guide that knows
+how MachineFriends works and can answer questions about your setup
+(`/ask how does escalation work?`). The REPL never changes files; a message
+to a slot in agent mode becomes a queued task instead.
+
+```sh
+machinefriends                      # in a project directory
 #   /add b qwen3-coder:30b temp=0.2  add a slot
 #   @all explain this function       send to every slot
-#   /ask how does escalation work?   ask the built-in guide
 #   /help                            all commands
-
-machinefriends worker                # run the scheduler (or use a LaunchAgent)
-machinefriends submit "Add a --dry-run flag with a test"
-machinefriends queue                 # or ctrl-w in the REPL
-machinefriends apply <id>            # take a finished task's change
 ```
 
 ## Docs
 
-- [docs/chores.md](docs/chores.md): recurring work on your own things (mail,
-  files, feeds) through a data task you approve
-- [docs/worklist.md](docs/worklist.md): the queue, scheduling rules, models and
-  budget, privacy and safety, per-project settings.
-- [docs/nightshift.md](docs/nightshift.md): an example of an existing overnight
-  agent setup scheduled through the worklist.
-- [AGENTS.md](AGENTS.md): code layout (packages under `internal/`) and
-  conventions for working on this code.
+- [docs/worklist.md](docs/worklist.md): the worker and the queue: when
+  things run, models and budget, privacy and safety, project settings,
+  standing orders, fair shares, usage.
+- [docs/chores.md](docs/chores.md): recurring work on your own things, and
+  [examples/chores/folder-labels](examples/chores/folder-labels), a complete
+  small chore to copy.
+- [AGENTS.md](AGENTS.md): code layout and conventions, for working on
+  MachineFriends itself.
 
-Unattended tasks run in git worktrees with a command allowlist. That is **not a
-sandbox**: see the safety section of the worklist docs.
+Unattended code tasks run in git worktrees with a command allowlist and
+sandboxed commands; read the safety section of the worklist docs before
+giving it a project you care about.
