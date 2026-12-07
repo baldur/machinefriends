@@ -2,9 +2,11 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/llm"
@@ -139,4 +141,18 @@ func runQueued(t *testing.T, task *queue.Task, model string, replies ...llm.Mess
 		t.Fatal(err)
 	}
 	return got, f
+}
+
+func TestListingsShowWhenTasksWereMade(t *testing.T) {
+	made := time.Date(time.Now().Year(), 3, 4, 9, 5, 0, 0, time.Local)
+	line := TaskLine(&queue.Task{ID: "x", Status: queue.StatusQueued, Title: "sort photos", Created: made, Updated: made})
+	if !strings.Contains(line, "Mar  4 09:05") {
+		t.Errorf("a task line has its date: %q", line)
+	}
+	if got := When(made.AddDate(-1, 0, 0)); got != fmt.Sprintf("%d-03-04", made.Year()-1) {
+		t.Errorf("older than this year shows the year: %q", got)
+	}
+	if !strings.Contains(describeTask(&queue.Task{Created: made, Updated: made}), "created Mar  4 09:05") {
+		t.Error("show says when it was made")
+	}
 }

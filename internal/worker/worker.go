@@ -657,7 +657,7 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 		}
 		group := "standing:" + o.Name
 		var last, lastCreated time.Time
-		var latest *queue.Task
+		var latest, before *queue.Task
 		pending := false
 		for _, t := range tasks {
 			if t.Group != group {
@@ -671,12 +671,16 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 				last = t.Updated
 			}
 			if t.Created.After(lastCreated) {
-				lastCreated, latest = t.Created, t
+				lastCreated, latest, before = t.Created, t, latest
+			} else if before == nil || t.Created.After(before.Created) {
+				before = t
 			}
 		}
 		// A tick that went well can ask for the next one straight away
-		// ("now") or as soon as a task it submitted has finished.
-		follow := latest != nil && latest.Status == queue.StatusDone && latest.Next != ""
+		// ("now") or as soon as a task it submitted has finished. Two ticks
+		// in a row asking for the same thing with the same progress are
+		// stuck, not working: wait for the interval instead.
+		follow := latest != nil && latest.Status == queue.StatusDone && latest.Next != "" && !stalled(before, latest)
 		if pending || !(follow || standingDue(o, last, lastCreated, time.Now())) {
 			continue
 		}
@@ -701,6 +705,18 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 		added++
 	}
 	return added
+}
+
+// stalled reports whether a chained tick repeated the one before it: the
+// same follow-up asked for and the same backlog reported.
+func stalled(before, latest *queue.Task) bool {
+	if before == nil || before.Status != queue.StatusDone || before.Next != latest.Next {
+		return false
+	}
+	if before.Backlog == nil || latest.Backlog == nil {
+		return before.Backlog == nil && latest.Backlog == nil
+	}
+	return *before.Backlog == *latest.Backlog
 }
 
 // standingDue reports whether a standing order should queue another task:

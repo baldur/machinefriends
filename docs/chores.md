@@ -101,7 +101,9 @@ A tick writes `$MF_REPORT` (JSON) so the queue shows what it did:
   `status`.
 - `next`: the task the tick just submitted (or `"now"`). The next tick is
   queued straight away and starts when that task has finished, however it
-  ended; without `next` the chore waits for its interval.
+  ended; without `next` the chore waits for its interval. Two ticks in a
+  row asking for the same `next` with the same progress count as stuck, and
+  the chore waits for its interval: report progress when you chain.
 
 Ticks get `MF_SOURCE` and `MF_PRIORITY`, and tasks they submit inherit both,
 so a chore's model work has the chore's priority and counts toward its fair

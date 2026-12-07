@@ -347,7 +347,9 @@ The report can also say how much is left and when to run next:
 `"goal": "label every photo"`), shown by `status`. `next` is a task ID
 (queue the next run now, start it once that task has finished, however it
 ended) or `"now"`; without it, the order waits for its interval. Only a run
-that finished well can chain, so a failing command falls back to the interval.
+that finished well can chain, so a failing command falls back to the interval,
+and so does one that repeats itself (the same `next` and the same progress
+twice in a row), so a chore stuck on a finished task cannot spin.
 
 Commands also get `MF_TASK_ID`, `MF_TASK_DIR`, `MF_SOURCE` and `MF_PRIORITY`.
 Tasks they submit inherit the last two, so a chore's model work has the

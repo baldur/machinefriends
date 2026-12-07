@@ -308,6 +308,23 @@ func Submit(args []string) error {
 	return nil
 }
 
+// QueueHeader is the column header for TaskLine.
+func QueueHeader() string {
+	return fmt.Sprintf("%s%-16s %-11s %-13s %-9s %-12s %4s %7s  %s%s", ui.ColorDim, "ID", "STATUS", "MODEL", "PROJECT", "CREATED", "AGE", "COST", "TITLE / NOTE", ui.ColorReset)
+}
+
+// When is a date and time short enough for a listing: "Dec  7 19:39" this
+// year, "2025-12-07" before.
+func When(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	if t.Year() != time.Now().Year() {
+		return t.Format("2006-01-02")
+	}
+	return t.Format("Jan _2 15:04")
+}
+
 func age(t time.Time) string {
 	d := time.Since(t)
 	switch {
@@ -365,9 +382,9 @@ func TaskLine(t *queue.Task) string {
 	if t.Parent != "" {
 		indent = "↳ "
 	}
-	return fmt.Sprintf("%-16s %s%-11s%s %-13s %-9s %4s %7s  %s%s %s%s%s",
+	return fmt.Sprintf("%-16s %s%-11s%s %-13s %-9s %-12s %4s %7s  %s%s %s%s%s",
 		t.ID, statusColor(t.Status), t.Status, ui.ColorReset, ui.TruncRunes(model, 13), ui.TruncRunes(filepath.Base(t.Project), 9),
-		age(t.Created), cost, indent, ui.TruncRunes(t.Title, 40), ui.ColorDim, ui.TruncRunes(detail, 70), ui.ColorReset)
+		When(t.Created), age(t.Created), cost, indent, ui.TruncRunes(t.Title, 40), ui.ColorDim, ui.TruncRunes(detail, 70), ui.ColorReset)
 }
 
 // VisibleTasks returns unfinished tasks and ones finished in the last day.
@@ -410,7 +427,7 @@ func Queue(args []string) error {
 		ui.Say("%s\n", "no tasks to show")
 		return nil
 	}
-	ui.Say("%s%-16s %-11s %-13s %-9s %4s %7s  %s%s\n", ui.ColorDim, "ID", "STATUS", "MODEL", "PROJECT", "AGE", "COST", "TITLE / NOTE", ui.ColorReset)
+	ui.Say("%s\n", QueueHeader())
 	for _, t := range tasks {
 		ui.Say("%s\n", TaskLine(t))
 	}
@@ -478,6 +495,7 @@ func describeTask(t *queue.Task) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s%s%s  %s%s%s\n", ui.ColorBold, t.Title, ui.ColorReset, statusColor(t.Status), t.Status, ui.ColorReset)
 	fmt.Fprintf(&b, "  id %s · %s · project %s · priority %d\n", t.ID, t.Kind, t.Project, t.Priority)
+	fmt.Fprintf(&b, "  created %s (%s ago) · last changed %s\n", When(t.Created), age(t.Created), When(t.Updated))
 	if t.Note != "" {
 		fmt.Fprintf(&b, "  note: %s\n", t.Note)
 	}

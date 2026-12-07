@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/ui"
 	"github.com/baldur/machinefriends/internal/worker"
 )
@@ -144,6 +146,13 @@ func Chore(args []string) error {
 		if len(orders) == 0 {
 			ui.Say("no chores or standing orders yet: machinefriends chore add PATH\n")
 		}
+		tasks, _ := queue.List()
+		lastRun := map[string]time.Time{}
+		for _, t := range tasks {
+			if t.Group != "" && t.Finished() && t.Updated.After(lastRun[t.Group]) {
+				lastRun[t.Group] = t.Updated
+			}
+		}
 		for _, o := range orders {
 			state := "on"
 			if !o.Enabled {
@@ -153,7 +162,11 @@ func Chore(args []string) error {
 			if o.Chore != "" {
 				from = o.Chore
 			}
-			ui.Say("%-16s %-3s %s  (%s)\n", o.Name, state, schedule(o), from)
+			last := "never run"
+			if at, ok := lastRun["standing:"+o.Name]; ok {
+				last = "last run " + When(at)
+			}
+			ui.Say("%-16s %-3s %s  %s  (%s)\n", o.Name, state, schedule(o), last, from)
 			if o.Problem != "" {
 				ui.Say("                 ! %s\n", o.Problem)
 			} else if o.Goal != "" {

@@ -622,6 +622,23 @@ func TestStandingOrdersChainOnRequest(t *testing.T) {
 	}
 }
 
+func TestAStuckChainWaitsForItsInterval(t *testing.T) {
+	cfg := testkit.Home(t)
+	cfg.Standing = []config.StandingOrder{{Name: "photos", Project: t.TempDir(), Command: []string{"true"}, IntervalMinutes: 30, Enabled: true}}
+	w := &Worker{Running: map[string]*RunningTask{}, Used: map[string]bool{}}
+	now := time.Now()
+	tick := func(ago time.Duration, next string, done int) *queue.Task {
+		return &queue.Task{ID: fmt.Sprint(ago), Group: "standing:photos", Status: queue.StatusDone, Next: next,
+			Backlog: &queue.Backlog{Remaining: 100 - done, Done: done}, Created: now.Add(-ago), Updated: now.Add(-ago)}
+	}
+	if n := w.enqueueStanding(cfg, []*queue.Task{tick(2*time.Second, "batch-1", 0), tick(time.Second, "batch-1", 0)}); n != 0 {
+		t.Error("the same follow-up with the same progress twice is stuck: wait for the interval")
+	}
+	if n := w.enqueueStanding(cfg, []*queue.Task{tick(4*time.Second, "now", 0), tick(3*time.Second, "now", 24)}); n != 1 {
+		t.Error("a chain that makes progress keeps going")
+	}
+}
+
 func TestCommandsReportBacklogAndPassTheirSourceOn(t *testing.T) {
 	dir := t.TempDir()
 	script := `printf '{"verdict":"accepted","confidence":0.9,"summary":"%s %s","remaining":38000,"done":2000,"unit":"photos","next":"now"}' "$MF_SOURCE" "$MF_PRIORITY" > "$MF_REPORT"`
