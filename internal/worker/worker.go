@@ -397,6 +397,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	fits := func(s config.ModelSpec) bool { return (!vision || s.Vision) && (vision || !s.VisionOnly) }
 
 	var locals, clouds []config.ModelSpec
+	var keptForImages []string // strong enough, but vision_only
 	health := loadHealth()
 	var downNotes []string
 	usable := func(s config.ModelSpec) bool {
@@ -426,6 +427,9 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 		}
 	} else {
 		for _, s := range cfg.SortedModels() {
+			if s.Strength >= minS && !vision && s.VisionOnly {
+				keptForImages = append(keptForImages, s.Name)
+			}
 			if s.Strength < minS || !fits(s) || !usable(s) {
 				continue
 			}
@@ -486,6 +490,9 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	switch {
 	case len(locals) == 0 && len(clouds) == 0 && len(downNotes) > 0:
 		return nil, queue.StatusQueued, fmt.Sprintf("waiting: needs strength %d; %s", minS, strings.Join(downNotes, "; "))
+	case len(locals) == 0 && len(clouds) == 0 && len(keptForImages) > 0:
+		return nil, queue.StatusBlocked, fmt.Sprintf("needs strength %d; %s would do, but %s set to vision_only (images only) in %s",
+			minS, strings.Join(keptForImages, " and "), map[bool]string{true: "is", false: "are"}[len(keptForImages) == 1], config.Path())
 	case len(locals) == 0 && len(clouds) == 0:
 		return nil, queue.StatusBlocked, fmt.Sprintf("needs strength %d; no configured model is that strong", minS)
 	case needCloud && !cloudOK:

@@ -1,9 +1,11 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -649,5 +651,74 @@ func TestCommandsReportBacklogAndPassTheirSourceOn(t *testing.T) {
 	}
 	if got.Backlog == nil || got.Backlog.Remaining != 38000 || got.Backlog.Done != 2000 || got.Backlog.Unit != "photos" || got.Next != "now" {
 		t.Errorf("backlog and next are recorded: %+v %q", got.Backlog, got.Next)
+	}
+}
+
+func TestProjectSetupRunsOncePerWorktree(t *testing.T) {
+	wt := t.TempDir()
+	pc := queue.ProjectConfig{Setup: "echo ran >> setup.log"}
+	wd, _ := os.Getwd()
+	defer os.Chdir(wd)
+	os.Chdir(wt)
+	for i := 0; i < 2; i++ {
+		if err := projectSetup(context.Background(), wt, pc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(wt, "setup.log")); string(b) != "ran\n" {
+		t.Errorf("setup runs once per worktree, got %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(wt, config.StateDir, "setup-done")); err != nil {
+		t.Error("the marker lives in the worktree's state folder")
+	}
+}
+
+func TestFailingSetupCallsNoModel(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	os.WriteFile(repo+"/.machinefriends.json", []byte(`{"setup": "echo lockfile is out of date; exit 3"}`), 0644)
+	exec.Command("git", "-C", repo, "add", ".").Run()
+	exec.Command("git", "-C", repo, "commit", "-qm", "config").Run()
+	got, f := runQueued(t, &queue.Task{Prompt: "add a feature", Project: repo, Assessed: true}, "fakemodel",
+		llm.Message{Role: "assistant", Content: "<done>\nnothing\n</done>"})
+	if n := len(f.RequestsFor("fakemodel")); n != 0 {
+		t.Errorf("a failing setup must not reach the model: %d calls", n)
+	}
+	a := got.LastAttempt()
+	if a == nil || a.Outcome != "failed" || !strings.Contains(got.Note+a.Summary, "lockfile is out of date") {
+		t.Errorf("the attempt fails with the setup's output: %+v %+v", got, a)
+	}
+}
+
+func TestSetupRunsBeforeTheModel(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	os.WriteFile(repo+"/.machinefriends.json", []byte(`{"setup": "mkdir -p deps && echo ok > deps/ready", "test": "test -f deps/ready"}`), 0644)
+	os.WriteFile(repo+"/.gitignore", []byte("deps/\n"), 0644)
+	exec.Command("git", "-C", repo, "add", ".").Run()
+	exec.Command("git", "-C", repo, "commit", "-qm", "config").Run()
+	got, f := runQueued(t, &queue.Task{Prompt: "check deps", Project: repo, Assessed: true}, "fakemodel",
+		llm.Message{Role: "assistant", Content: "<done>\ndeps were there\n</done>"},
+		llm.Message{Role: "assistant", Content: `{"verdict":"accept","summary":"ok"}`})
+	if got.Status != queue.StatusDone || got.Checks != "passed" {
+		t.Fatalf("the check sees what setup made before the first turn: %+v", got)
+	}
+	if n := len(f.RequestsFor("fakemodel")); n != 2 {
+		t.Errorf("one turn and one evaluation: %d", n)
+	}
+}
+
+func TestABlockedTaskNamesModelsKeptForImages(t *testing.T) {
+	cfg := testkit.Home(t)
+	strong := testkit.Spec("strong", 4, true)
+	strong.Vision, strong.VisionOnly = true, true
+	cfg.Models = []config.ModelSpec{testkit.Spec("small", 2, false), strong}
+	task := &queue.Task{Kind: queue.KindAgent, MinStrength: 4, Stage: queue.StageExecute, Created: time.Now()}
+	s, status, note := chooseModel(task, cfg, MachineState{}, 1, true, true, 0)
+	if s != nil || status != queue.StatusBlocked || !strings.Contains(note, "strong would do, but is set to vision_only") {
+		t.Errorf("the note says why the strong model was passed over: %v %q %q", s, status, note)
+	}
+	strong.VisionOnly = false
+	cfg.Models[1] = strong
+	if s, _, _ := chooseModel(task, cfg, MachineState{}, 1, true, true, 0); s == nil || s.Name != "strong" {
+		t.Error("without vision_only it takes the code task")
 	}
 }
