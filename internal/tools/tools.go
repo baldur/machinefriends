@@ -364,7 +364,13 @@ func Search(pattern, dir string) ToolResult {
 // Exec runs cmd with sh -c. Cancelling ctx (Ctrl-C) or the timeout kills
 // the command and everything it started.
 func Exec(ctx context.Context, cmd string) ToolResult {
-	return runArgv(ctx, []string{"sh", "-c", cmd})
+	return runArgv(ctx, []string{"sh", "-c", cmd}, execTimeout)
+}
+
+// ExecTimeout is Exec with its own time limit, for a project's setup and
+// checks, which can take longer than a command the model runs.
+func ExecTimeout(ctx context.Context, cmd string, limit time.Duration) ToolResult {
+	return runArgv(ctx, []string{"sh", "-c", cmd}, limit)
 }
 
 // ExecArgv runs a program directly, without a shell: nothing in the
@@ -373,11 +379,11 @@ func ExecArgv(ctx context.Context, argv []string) ToolResult {
 	if len(argv) == 0 {
 		return Fail("empty command")
 	}
-	return runArgv(ctx, argv)
+	return runArgv(ctx, argv, execTimeout)
 }
 
-func runArgv(ctx context.Context, argv []string) ToolResult {
-	tctx, cancel := context.WithTimeout(ctx, execTimeout)
+func runArgv(ctx context.Context, argv []string, limit time.Duration) ToolResult {
+	tctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	argv = Current.wrap(argv)
 	c := exec.CommandContext(tctx, argv[0], argv[1:]...)
@@ -393,7 +399,7 @@ func runArgv(ctx context.Context, argv []string) ToolResult {
 	case ctx.Err() != nil:
 		return Fail("%s\n[cancelled by the user]", output)
 	case tctx.Err() == context.DeadlineExceeded:
-		return Fail("%s\n[killed: timed out after %s]", output, execTimeout)
+		return Fail("%s\n[killed: timed out after %s]", output, limit)
 	case err != nil:
 		return Fail("%s\n[%v]", output, err)
 	}

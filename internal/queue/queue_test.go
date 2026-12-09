@@ -1,9 +1,11 @@
 package queue
 
 import (
+	"encoding/json"
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/baldur/machinefriends/internal/testkit"
 )
@@ -52,5 +54,16 @@ func TestCloudAllowed(t *testing.T) {
 	}
 	if CloudAllowed(&Task{Kind: KindCommand, Cloud: "allow"}, cfg) {
 		t.Error("command tasks always run locally")
+	}
+}
+
+func TestProjectTimeLimits(t *testing.T) {
+	var pc ProjectConfig
+	if pc.CheckTimeout() != 2*time.Minute || pc.SetupTimeout() != 10*time.Minute {
+		t.Errorf("defaults: check %s, setup %s", pc.CheckTimeout(), pc.SetupTimeout())
+	}
+	json.Unmarshal([]byte(`{"check_minutes": 8, "setup_minutes": 0.5}`), &pc)
+	if pc.CheckTimeout() != 8*time.Minute || pc.SetupTimeout() != 30*time.Second {
+		t.Errorf("from .machinefriends.json: check %s, setup %s", pc.CheckTimeout(), pc.SetupTimeout())
 	}
 }

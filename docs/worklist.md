@@ -290,9 +290,25 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   "test": "pnpm test",
   "model": "local-big",
   "network": false,
+  "setup": "pnpm install --frozen-lockfile --offline",
+  "setup_minutes": 10,
+  "check_minutes": 5,
   "apply": ["python3", "chore.py", "apply"]
 }
 ```
+
+`setup` runs once in each new task worktree, before any model is called:
+typically installing dependencies, which a fresh worktree doesn't have. It
+runs in the task's sandbox with the project's `network` setting, so an
+offline install from the local package store works without network. If it
+fails, the attempt fails with its output in the log and the note, and no
+model is called. A marker in the worktree's `.mf/` folder (never committed)
+keeps it from running again when the task resumes. `setup_minutes` limits it
+(default 10).
+
+`check_minutes` limits the `test` check run before `<done>` counts (default
+2); raise it for a test suite that takes longer. Commands the model runs
+itself keep a 2-minute limit.
 
 `apply` is the command `machinefriends apply ID` runs for the project's data
 tasks, with the results in `$MF_RESULTS` (see [chores.md](chores.md)).

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUnattendedCommand(t *testing.T) {
@@ -113,5 +114,16 @@ func TestCommandsInsideASandboxRunWithoutASecondOne(t *testing.T) {
 	}
 	if !SandboxAvailable() {
 		t.Error("outside a sandbox, sandbox-exec should still be used")
+	}
+}
+
+func TestACommandPastItsLimitIsKilled(t *testing.T) {
+	start := time.Now()
+	r := ExecTimeout(context.Background(), "sleep 30", 300*time.Millisecond)
+	if r.OK || !strings.Contains(r.Output, "timed out after 300ms") {
+		t.Errorf("killed at its limit: %+v", r)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Error("it did not wait for the command")
 	}
 }

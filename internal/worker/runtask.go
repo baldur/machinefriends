@@ -433,18 +433,22 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 	}
 	startTip, _ := tools.RunGit(wt, "rev-parse", "HEAD")
 	startTip = strings.TrimSpace(startTip)
+	pc := queue.LoadProjectConfig(t.Project)
 	if cfg.Sandbox && tools.SandboxAvailable() {
 		gitDir, _ := tools.RunGit(wt, "rev-parse", "--absolute-git-dir")
-		tools.Current = tools.TaskSandbox(wt, strings.TrimSpace(gitDir), config.Home(), queue.LoadProjectConfig(t.Project).Network)
+		tools.Current = tools.TaskSandbox(wt, strings.TrimSpace(gitDir), config.Home(), pc.Network)
 		defer func() { tools.Current = nil }()
 		ui.Say("  commands run in a sandbox (writes only to the worktree, network %s)\n",
 			map[bool]string{true: "allowed by the project", false: "only to this machine"}[tools.Current.Network])
 	}
 
+	if err := projectSetup(ctx, wt, pc); err != nil {
+		return plain("failed", err.Error())
+	}
+
 	a := roleAgent(spec, opts, cfg.Worker.MaxTurns)
 	a.OnStats = onStats
 	a.Extra = unattendedPrompt(t, cfg)
-	pc := queue.LoadProjectConfig(t.Project)
 	test := pc.TestCommand(t.Project)
 	a.ExecArgv = true // no shell: arguments are never expanded
 	a.AllowExec = func(cmd string) (bool, string) {
@@ -456,7 +460,7 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 	if test != "" {
 		a.Verify = func(ctx context.Context) (string, bool) {
 			ui.Say("  [check] %s\n", test)
-			r := tools.Exec(ctx, test)
+			r := tools.ExecTimeout(ctx, test, pc.CheckTimeout())
 			if r.OK {
 				ui.Say("  %s✓ checks pass%s\n", ui.ColorGreen, ui.ColorReset)
 			} else {
@@ -544,6 +548,39 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 		t.Result, t.Executor, t.Checks = summary, spec.Name, checks
 		t.Stage, t.Status, t.Note = queue.StageEvaluate, queue.StatusQueued, "done by "+spec.Name+"; next: evaluate"
 	}}
+}
+
+// projectSetup runs the project's setup command once per worktree (e.g. to
+// install dependencies), before any model is called. A marker under the
+// worktree's state folder, which is never committed and survives
+// resetWorktree, records that it has run.
+func projectSetup(ctx context.Context, wt string, pc queue.ProjectConfig) error {
+	if pc.Setup == "" {
+		return nil
+	}
+	marker := filepath.Join(wt, config.StateDir, "setup-done")
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	}
+	ui.Say("  [setup] %s\n", pc.Setup)
+	r := tools.ExecTimeout(ctx, pc.Setup, pc.SetupTimeout())
+	if !r.OK {
+		ui.Say("%s\n", r.Output)
+		return fmt.Errorf("setup failed (%s): %s", pc.Setup, lastLines(r.Output, 5))
+	}
+	if err := os.MkdirAll(filepath.Dir(marker), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(marker, []byte(pc.Setup+"\n"), 0644)
+}
+
+// lastLines keeps the end of a command's output, where errors usually are.
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, " / ")
 }
 
 func unattendedPrompt(t *queue.Task, cfg config.Config) string {

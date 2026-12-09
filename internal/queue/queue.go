@@ -376,6 +376,26 @@ type ProjectConfig struct {
 	// tasks, e.g. ["python3", "chore.py", "apply"]. It gets the results in
 	// MF_RESULTS (results.jsonl) and decides itself what to do with them.
 	Apply []string `json:"apply,omitempty"`
+	// Setup runs once in each new task worktree before the model starts,
+	// in the task's sandbox with the project's network setting, e.g.
+	// "pnpm install --frozen-lockfile --offline". If it fails, the attempt
+	// fails without calling a model.
+	Setup        string  `json:"setup,omitempty"`
+	SetupMinutes float64 `json:"setup_minutes,omitempty"` // limit for setup, default 10
+	CheckMinutes float64 `json:"check_minutes,omitempty"` // limit for the test check, default 2
+}
+
+// SetupTimeout is the time limit for the project's setup command.
+func (pc ProjectConfig) SetupTimeout() time.Duration { return minutes(pc.SetupMinutes, 10) }
+
+// CheckTimeout is the time limit for the test check before <done>.
+func (pc ProjectConfig) CheckTimeout() time.Duration { return minutes(pc.CheckMinutes, 2) }
+
+func minutes(m, def float64) time.Duration {
+	if m <= 0 {
+		m = def
+	}
+	return time.Duration(m * float64(time.Minute))
 }
 
 // TestCommand is what an unattended task must pass before <done> counts:
