@@ -3,6 +3,8 @@ package tools
 import (
 	"context"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -78,5 +80,38 @@ func TestTaskSandboxCoversSecrets(t *testing.T) {
 		if !strings.Contains(p, want) {
 			t.Errorf("profile should mention %s", want)
 		}
+	}
+}
+
+// When a task works on MachineFriends itself, its checks run these tests
+// inside the task's sandbox, and macOS refuses to apply a second sandbox
+// there. Commands must then run (still confined by the outer one) instead of
+// failing with "sandbox_apply: Operation not permitted".
+func TestCommandsInsideASandboxRunWithoutASecondOne(t *testing.T) {
+	if os.Getenv("MF_NESTED_PROBE") == "1" {
+		if !insideSandbox() {
+			t.Fatal("inside a restrictive sandbox, insideSandbox should say so")
+		}
+		Current = &Sandbox{Writable: []string{t.TempDir(), "/dev"}}
+		defer func() { Current = nil }()
+		if r := Exec(context.Background(), "echo inside"); !r.OK || !strings.Contains(r.Output, "inside") {
+			t.Fatalf("a command inside a sandbox should run: %s", r.Output)
+		}
+		return
+	}
+	if runtime.GOOS != "darwin" {
+		t.Skip("sandbox-exec is macOS only")
+	}
+	if insideSandbox() {
+		t.Skip("already inside a sandbox: the child run below is this case")
+	}
+	profile := `(version 1)(allow default)(deny file-write* (require-not (require-any (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/dev"))))`
+	cmd := exec.Command("sandbox-exec", "-p", profile, os.Args[0], "-test.run", "^TestCommandsInsideASandboxRunWithoutASecondOne$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "MF_NESTED_PROBE=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the run inside a sandbox failed: %v\n%s", err, out)
+	}
+	if !SandboxAvailable() {
+		t.Error("outside a sandbox, sandbox-exec should still be used")
 	}
 }

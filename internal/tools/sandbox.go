@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 // Sandbox limits what commands run by an unattended task can do, using
@@ -32,8 +33,30 @@ func SandboxAvailable() bool {
 	if runtime.GOOS != "darwin" {
 		return false
 	}
-	_, err := exec.LookPath("sandbox-exec")
-	return err == nil
+	if _, err := exec.LookPath("sandbox-exec"); err != nil {
+		return false
+	}
+	return !insideSandbox()
+}
+
+var nested struct {
+	once sync.Once
+	yes  bool
+}
+
+// insideSandbox reports whether this process already runs inside a
+// restrictive sandbox, where macOS refuses to apply another one
+// ("sandbox_apply: Operation not permitted"). That happens when a task's
+// checks run MachineFriends' own tests: those commands are already confined
+// by the task's sandbox, so they run without a second one instead of failing.
+// Any other failure of the probe is not treated as nested, so a broken
+// sandbox-exec still makes commands fail rather than run unconfined.
+func insideSandbox() bool {
+	nested.once.Do(func() {
+		out, err := exec.Command("sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true").CombinedOutput()
+		nested.yes = err != nil && strings.Contains(string(out), "Operation not permitted")
+	})
+	return nested.yes
 }
 
 // TaskSandbox is the sandbox for a task working in worktree, whose git
