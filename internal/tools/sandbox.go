@@ -90,11 +90,48 @@ func TaskSandbox(worktree, gitDir, mfHome string, network bool) *Sandbox {
 	return &Sandbox{Writable: writable, DenyRead: deny, Readable: []string{worktree}, Network: network}
 }
 
-func sbQuote(p string) string {
+// realPath is p as the sandbox sees it (/tmp is /private/tmp).
+func realPath(p string) string {
 	if abs, err := filepath.EvalSymlinks(p); err == nil {
-		p = abs // the sandbox sees real paths (/tmp is /private/tmp)
+		return abs
 	}
-	return fmt.Sprintf("%q", p)
+	return filepath.Clean(p)
+}
+
+func sbQuote(p string) string {
+	return fmt.Sprintf("%q", realPath(p))
+}
+
+// readableParents lists the folders between each DenyRead path and a
+// Readable exception inside it: the DenyRead path itself and every folder
+// below it down to the exception's parent. Node (realpath), pnpm and others
+// stat every parent of the working folder, so a task's worktree under
+// ~/.machinefriends/tasks/<id> is useless unless those folders can be
+// stat'ed. Only metadata of these exact folders is allowed; listing them or
+// reading anything in them stays denied.
+func (s *Sandbox) readableParents() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, r := range s.Readable {
+		r = realPath(r)
+		for _, d := range s.DenyRead {
+			d = realPath(d)
+			rel, err := filepath.Rel(d, r)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+				continue
+			}
+			for p := filepath.Dir(r); ; p = filepath.Dir(p) {
+				if !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+				}
+				if p == d || p == filepath.Dir(p) {
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // Profile is the sandbox-exec profile.
@@ -116,6 +153,13 @@ func (s *Sandbox) Profile() string {
 			b.WriteString(" (require-not (subpath " + sbQuote(r) + "))")
 		}
 		b.WriteString("))\n")
+		if parents := s.readableParents(); len(parents) > 0 {
+			b.WriteString("(allow file-read-metadata")
+			for _, p := range parents {
+				b.WriteString(" (literal " + fmt.Sprintf("%q", p) + ")")
+			}
+			b.WriteString(")\n")
+		}
 	}
 	if !s.Network {
 		b.WriteString("(deny network-outbound (require-not (remote ip \"localhost:*\")))\n")

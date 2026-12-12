@@ -271,7 +271,8 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   true`, the default). They may write only to the task's worktree, its git
   metadata, temporary folders and build caches; they can't read SSH keys, AWS
   or GitHub credentials, keychains, mail, messages, browser data or other
-  tasks; and they can't reach the network beyond this machine, unless the
+  tasks (the folders above the worktree, such as `~/.machinefriends`, can be
+  stat'ed, which Node and pnpm need, but not listed or read); and they can't reach the network beyond this machine, unless the
   project says `"network": true` in `.machinefriends.json` (e.g. to download
   dependencies). MachineFriends' own work (model calls, git commits) runs
   outside the sandbox. Command tasks (standing orders and chores) are not

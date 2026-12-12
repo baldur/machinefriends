@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -80,6 +81,43 @@ func TestTaskSandboxCoversSecrets(t *testing.T) {
 	for _, want := range []string{home + "/.ssh", home + "/.aws", "/x/tasks/1/worktree", "/proj/.git/worktrees/worktree"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("profile should mention %s", want)
+		}
+	}
+}
+
+// Node and pnpm stat every parent of the working folder, and a task's
+// worktree sits inside MF_HOME, which the sandbox hides. The folders on the
+// way down can be stat'ed; they still can't be listed, and their files can't
+// be read.
+func TestATaskCanStatTheFoldersAboveItsWorktree(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("sandbox-exec is macOS only")
+	}
+	mfHome := t.TempDir()
+	task := filepath.Join(mfHome, "tasks", "1")
+	wt := filepath.Join(task, "worktree")
+	os.MkdirAll(wt, 0755)
+	os.WriteFile(filepath.Join(mfHome, "config.json"), []byte(`{"secret":1}`), 0644)
+	os.WriteFile(filepath.Join(task, "task.json"), []byte(`{"secret":2}`), 0644)
+	Current = TaskSandbox(wt, "", mfHome, false)
+	defer func() { Current = nil }()
+	ctx := context.Background()
+	for _, dir := range []string{mfHome, filepath.Join(mfHome, "tasks"), task, wt} {
+		if r := ExecArgv(ctx, []string{"stat", dir}); !r.OK {
+			t.Errorf("stat %s should work: %s", dir, r.Output)
+		}
+	}
+	if r := ExecArgv(ctx, []string{"sh", "-c", "cd " + wt + " && pwd -P && realpath ."}); !r.OK {
+		t.Errorf("resolving the worktree's real path should work: %s", r.Output)
+	}
+	for _, dir := range []string{mfHome, filepath.Join(mfHome, "tasks"), task} {
+		if r := ExecArgv(ctx, []string{"ls", dir}); r.OK {
+			t.Errorf("listing %s must fail: %s", dir, r.Output)
+		}
+	}
+	for _, f := range []string{filepath.Join(mfHome, "config.json"), filepath.Join(task, "task.json")} {
+		if r := ExecArgv(ctx, []string{"cat", f}); r.OK || strings.Contains(r.Output, "secret") {
+			t.Errorf("reading %s must fail: %s", f, r.Output)
 		}
 	}
 }
