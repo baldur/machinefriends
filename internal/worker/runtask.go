@@ -551,7 +551,8 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 }
 
 // projectSetup runs the project's setup command once per worktree (e.g. to
-// install dependencies), before any model is called. A marker under the
+// install dependencies), before any model is called, in the task's sandbox
+// plus the project's setup_writable folders. A marker under the
 // worktree's state folder, which is never committed and survives
 // resetWorktree, records that it has run.
 func projectSetup(ctx context.Context, wt string, pc queue.ProjectConfig) error {
@@ -562,8 +563,14 @@ func projectSetup(ctx context.Context, wt string, pc queue.ProjectConfig) error 
 	if _, err := os.Stat(marker); err == nil {
 		return nil
 	}
+	extra, err := pc.SetupWritablePaths()
+	if err != nil {
+		return err
+	}
 	ui.Say("  [setup] %s\n", pc.Setup)
-	r := tools.ExecTimeout(ctx, pc.Setup, pc.SetupTimeout())
+	// Only setup gets the extra folders: a copy of the task's sandbox, so the
+	// model's commands and the check that follow keep the narrower one.
+	r := tools.ExecIn(ctx, tools.Current.WithWritable(extra...), pc.Setup, pc.SetupTimeout())
 	if !r.OK {
 		ui.Say("%s\n", r.Output)
 		return fmt.Errorf("setup failed (%s): %s", pc.Setup, lastLines(r.Output, 5))

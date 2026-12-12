@@ -722,3 +722,37 @@ func TestABlockedTaskNamesModelsKeptForImages(t *testing.T) {
 		t.Error("without vision_only it takes the code task")
 	}
 }
+
+// pnpm writes to its store even offline. Setup may write there; the model's
+// commands and the check must not, or code a model wrote could change the
+// packages every project on the Mac installs.
+func TestSetupWritableIsForSetupOnly(t *testing.T) {
+	if !tools.SandboxAvailable() {
+		t.Skip("needs sandbox-exec (and not already inside a sandbox)")
+	}
+	wt, store := t.TempDir(), t.TempDir()
+	tools.Current = &tools.Sandbox{Writable: []string{wt, "/dev"}}
+	defer func() { tools.Current = nil }()
+	wd, _ := os.Getwd()
+	defer os.Chdir(wd)
+	os.Chdir(wt)
+	pc := queue.ProjectConfig{Setup: "touch " + store + "/from-setup", SetupWritable: []string{store}}
+	if err := projectSetup(context.Background(), wt, pc); err != nil {
+		t.Fatalf("setup may write to setup_writable: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(store, "from-setup")); err != nil {
+		t.Fatal("setup's file is there")
+	}
+	if r := tools.Exec(context.Background(), "touch "+store+"/from-model"); r.OK {
+		t.Error("a command the model runs later in the task must not write there")
+	}
+	if r := tools.ExecTimeout(context.Background(), "touch "+store+"/from-check", time.Minute); r.OK {
+		t.Error("nor may the test check")
+	}
+	if len(tools.Current.Writable) != 2 {
+		t.Errorf("the task's own sandbox is unchanged: %v", tools.Current.Writable)
+	}
+	if r := tools.Exec(context.Background(), "touch "+wt+"/in-worktree"); !r.OK {
+		t.Errorf("the worktree stays writable: %s", r.Output)
+	}
+}

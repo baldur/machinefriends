@@ -59,6 +59,17 @@ func insideSandbox() bool {
 	return nested.yes
 }
 
+// WithWritable returns a copy of the sandbox that may also write to extra;
+// the sandbox itself is unchanged. Without a sandbox there is nothing to add.
+func (s *Sandbox) WithWritable(extra ...string) *Sandbox {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	c.Writable = append(append([]string(nil), s.Writable...), extra...)
+	return &c
+}
+
 // TaskSandbox is the sandbox for a task working in worktree, whose git
 // metadata lives in gitDir (the project's .git/worktrees/<name>).
 func TaskSandbox(worktree, gitDir, mfHome string, network bool) *Sandbox {

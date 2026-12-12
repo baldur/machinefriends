@@ -364,13 +364,19 @@ func Search(pattern, dir string) ToolResult {
 // Exec runs cmd with sh -c. Cancelling ctx (Ctrl-C) or the timeout kills
 // the command and everything it started.
 func Exec(ctx context.Context, cmd string) ToolResult {
-	return runArgv(ctx, []string{"sh", "-c", cmd}, execTimeout)
+	return runArgv(ctx, Current, []string{"sh", "-c", cmd}, execTimeout)
 }
 
 // ExecTimeout is Exec with its own time limit, for a project's setup and
 // checks, which can take longer than a command the model runs.
 func ExecTimeout(ctx context.Context, cmd string, limit time.Duration) ToolResult {
-	return runArgv(ctx, []string{"sh", "-c", cmd}, limit)
+	return runArgv(ctx, Current, []string{"sh", "-c", cmd}, limit)
+}
+
+// ExecIn is ExecTimeout in a given sandbox instead of Current, for the one
+// command (a project's setup) that may write where the others may not.
+func ExecIn(ctx context.Context, sb *Sandbox, cmd string, limit time.Duration) ToolResult {
+	return runArgv(ctx, sb, []string{"sh", "-c", cmd}, limit)
 }
 
 // ExecArgv runs a program directly, without a shell: nothing in the
@@ -379,13 +385,13 @@ func ExecArgv(ctx context.Context, argv []string) ToolResult {
 	if len(argv) == 0 {
 		return Fail("empty command")
 	}
-	return runArgv(ctx, argv, execTimeout)
+	return runArgv(ctx, Current, argv, execTimeout)
 }
 
-func runArgv(ctx context.Context, argv []string, limit time.Duration) ToolResult {
+func runArgv(ctx context.Context, sb *Sandbox, argv []string, limit time.Duration) ToolResult {
 	tctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	argv = Current.wrap(argv)
+	argv = sb.wrap(argv)
 	c := exec.CommandContext(tctx, argv[0], argv[1:]...)
 	c.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat")
 	SetProcessGroup(c)

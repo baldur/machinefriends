@@ -292,6 +292,7 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   "network": false,
   "setup": "pnpm install --frozen-lockfile --offline",
   "setup_minutes": 10,
+  "setup_writable": ["~/Library/pnpm"],
   "check_minutes": 5,
   "apply": ["python3", "chore.py", "apply"]
 }
@@ -305,6 +306,13 @@ fails, the attempt fails with its output in the log and the note, and no
 model is called. A marker in the worktree's `.mf/` folder (never committed)
 keeps it from running again when the task resumes. `setup_minutes` limits it
 (default 10).
+
+`setup_writable` lists folders only `setup` may write to, beyond the task's
+sandbox (`~` is expanded). pnpm, for one, writes to its store
+(`~/Library/pnpm`) even offline. The model's commands and the `test` check
+never get these folders: if they did, code a model wrote could change the
+packages every project on the Mac installs. Name the folder itself; `~` or
+`/` is refused.
 
 `check_minutes` limits the `test` check run before `<done>` counts (default
 2); raise it for a test suite that takes longer. Commands the model runs

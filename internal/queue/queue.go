@@ -382,7 +382,30 @@ type ProjectConfig struct {
 	// fails without calling a model.
 	Setup        string  `json:"setup,omitempty"`
 	SetupMinutes float64 `json:"setup_minutes,omitempty"` // limit for setup, default 10
-	CheckMinutes float64 `json:"check_minutes,omitempty"` // limit for the test check, default 2
+	// SetupWritable are folders only the setup command may write to, on top
+	// of the task's sandbox, e.g. ["~/Library/pnpm"] for pnpm's store. The
+	// model's commands and the test check never get them: code a model wrote
+	// must not change packages every project on the Mac installs.
+	SetupWritable []string `json:"setup_writable,omitempty"`
+	CheckMinutes  float64  `json:"check_minutes,omitempty"` // limit for the test check, default 2
+}
+
+// SetupWritablePaths are SetupWritable with ~ expanded. A relative path, or
+// one that would open up the whole disk or home folder, is an error.
+func (pc ProjectConfig) SetupWritablePaths() ([]string, error) {
+	home, _ := os.UserHomeDir()
+	var out []string
+	for _, p := range pc.SetupWritable {
+		abs := filepath.Clean(config.ExpandHome(p))
+		switch {
+		case !filepath.IsAbs(abs):
+			return nil, fmt.Errorf("setup_writable %q: use an absolute path or one starting with ~/", p)
+		case abs == "/" || abs == home || abs == filepath.Dir(home):
+			return nil, fmt.Errorf("setup_writable %q: too wide; name the folder setup needs, e.g. ~/Library/pnpm", p)
+		}
+		out = append(out, abs)
+	}
+	return out, nil
 }
 
 // SetupTimeout is the time limit for the project's setup command.

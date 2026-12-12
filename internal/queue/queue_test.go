@@ -67,3 +67,16 @@ func TestProjectTimeLimits(t *testing.T) {
 		t.Errorf("from .machinefriends.json: check %s, setup %s", pc.CheckTimeout(), pc.SetupTimeout())
 	}
 }
+
+func TestSetupWritablePaths(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	got, err := ProjectConfig{SetupWritable: []string{"~/Library/pnpm", "/opt/cache/"}}.SetupWritablePaths()
+	if err != nil || len(got) != 2 || got[0] != home+"/Library/pnpm" || got[1] != "/opt/cache" {
+		t.Errorf("~ is expanded and paths cleaned: %v %v", got, err)
+	}
+	for _, bad := range []string{"node_modules", "~", "/", "~/"} {
+		if _, err := (ProjectConfig{SetupWritable: []string{bad}}).SetupWritablePaths(); err == nil {
+			t.Errorf("%q is refused", bad)
+		}
+	}
+}
