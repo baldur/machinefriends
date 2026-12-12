@@ -42,6 +42,21 @@ func LogEvent(entry map[string]any) {
 }
 
 const (
-	StateDir    = ".mf"
-	SessionPath = ".mf/session.json"
+	StateDir = ".mf"
+	// Version is MachineFriends' version; ContractVersion is the version of
+	// the contract with client programs (docs/clients.md): the capabilities
+	// JSON, submit/show/lease output and exit codes. A client may rely on
+	// fields of the same major contract version.
+	Version         = "0.13.0"
+	ContractVersion = "1.0.0"
+	SessionPath     = ".mf/session.json"
 )
+
+// AgentLabel is the worker's LaunchAgent; LaunchAgentPath is its plist,
+// present once `machinefriends worker install` has run.
+const AgentLabel = "com.machinefriends.worker"
+
+func LaunchAgentPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Library", "LaunchAgents", AgentLabel+".plist")
+}

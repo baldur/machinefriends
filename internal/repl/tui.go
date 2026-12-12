@@ -165,7 +165,7 @@ func newTUIModel(s *session.Session) *tuiModel {
 	}
 	in.Focus()
 	m := &tuiModel{sess: s, panes: map[string]*pane{}, console: &pane{}, input: in}
-	m.console.append(fmt.Sprintf("%sMachineFriends v%s%s\n\n%s", ui.ColorBold, version, ui.ColorReset, commandHelp()))
+	m.console.append(fmt.Sprintf("%sMachineFriends v%s%s\n\n%s", ui.ColorBold, config.Version, ui.ColorReset, commandHelp()))
 	if len(s.Slots) > 0 && s.Slots[0].Mode == "guide" {
 		m.console.append(fmt.Sprintf("\n  %s knows how MachineFriends works: ask it anything (/mode %s chat for a plain model)\n", s.Slots[0].Name, s.Slots[0].Name))
 	}

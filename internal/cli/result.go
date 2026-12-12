@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/baldur/machinefriends/internal/agent"
+	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/tools"
 	"github.com/baldur/machinefriends/internal/ui"
@@ -35,35 +36,37 @@ func (e ExitError) Error() string { return fmt.Sprintf("exit %d", e.Code) }
 
 // Envelope is a task as JSON for whoever submitted it.
 type Envelope struct {
-	ID         string          `json:"id"`
-	Title      string          `json:"title"`
-	Kind       string          `json:"kind"`
-	Project    string          `json:"project"`
-	State      string          `json:"state"`
-	Stage      string          `json:"stage,omitempty"`
-	Note       string          `json:"note,omitempty"`
-	Question   string          `json:"question,omitempty"`
-	Verdict    string          `json:"verdict,omitempty"`
-	Confidence float64         `json:"confidence,omitempty"`
-	Evidence   []string        `json:"evidence,omitempty"`
-	Result     string          `json:"result,omitempty"`
-	Artifacts  []string        `json:"artifacts,omitempty"` // result files
-	Decision   string          `json:"decision,omitempty"`  // good or bad, once someone decided
-	Inputs     []string        `json:"inputs,omitempty"`
-	Branch     string          `json:"branch,omitempty"`
-	Base       string          `json:"base,omitempty"`
-	DiffStat   string          `json:"diff_stat,omitempty"`
-	Contract   *queue.Contract `json:"contract,omitempty"`
-	Reviews    []queue.Review  `json:"reviews,omitempty"`
-	Attempts   []queue.Attempt `json:"attempts,omitempty"`
-	Parts      []string        `json:"parts,omitempty"`
-	CostUSD    float64         `json:"cost_usd"`
-	Log        string          `json:"log"`
-	ExitCode   int             `json:"exit_code"`
+	ContractVersion string          `json:"contract_version"`
+	ID              string          `json:"id"`
+	Title           string          `json:"title"`
+	Kind            string          `json:"kind"`
+	Project         string          `json:"project"`
+	State           string          `json:"state"`
+	Stage           string          `json:"stage,omitempty"`
+	Note            string          `json:"note,omitempty"`
+	Question        string          `json:"question,omitempty"`
+	Verdict         string          `json:"verdict,omitempty"`
+	Confidence      float64         `json:"confidence,omitempty"`
+	Evidence        []string        `json:"evidence,omitempty"`
+	Result          string          `json:"result,omitempty"`
+	Artifacts       []string        `json:"artifacts,omitempty"` // result files
+	Decision        string          `json:"decision,omitempty"`  // good or bad, once someone decided
+	Inputs          []string        `json:"inputs,omitempty"`
+	Branch          string          `json:"branch,omitempty"`
+	Base            string          `json:"base,omitempty"`
+	DiffStat        string          `json:"diff_stat,omitempty"`
+	Contract        *queue.Contract `json:"contract,omitempty"`
+	Reviews         []queue.Review  `json:"reviews,omitempty"`
+	Attempts        []queue.Attempt `json:"attempts,omitempty"`
+	Parts           []string        `json:"parts,omitempty"`
+	CostUSD         float64         `json:"cost_usd"`
+	Log             string          `json:"log"`
+	ExitCode        int             `json:"exit_code"`
+	Lease           *queue.Lease    `json:"lease,omitempty"`
 }
 
 func envelope(t *queue.Task) Envelope {
-	e := Envelope{ID: t.ID, Title: t.Title, Kind: t.Kind, Project: t.Project, State: t.Status, Note: t.Note,
+	e := Envelope{ContractVersion: config.ContractVersion, Lease: t.Lease, ID: t.ID, Title: t.Title, Kind: t.Kind, Project: t.Project, State: t.Status, Note: t.Note,
 		Verdict: t.Verdict, Confidence: t.Confidence, Evidence: t.Evidence, Result: t.Result,
 		Artifacts: t.Artifacts, Decision: t.Decision, Inputs: t.Inputs, Branch: t.Branch, Base: t.Base, Contract: t.Contract, Reviews: t.Reviews, Attempts: t.Attempts,
 		Parts: t.Children, CostUSD: t.Cost(), Log: queue.TaskLog(t.ID), ExitCode: exitCode(t)}
@@ -293,8 +296,6 @@ func verdictColor(v string) string {
 	return ui.ColorYellow
 }
 
-const maxInputBytes = 2 << 30 // 2 GB of inputs per task
-
 // copyInputs copies the given files and folders into the task's inputs
 // folder (hidden files skipped), so the task works on a fixed snapshot.
 func copyInputs(t *queue.Task, paths []string) (int, error) {
@@ -334,8 +335,8 @@ func copyInputs(t *queue.Task, paths []string) (int, error) {
 			if err != nil {
 				return err
 			}
-			if total += fi.Size(); total > maxInputBytes {
-				return fmt.Errorf("the inputs are over %d GB", maxInputBytes>>30)
+			if total += fi.Size(); total > queue.MaxInputBytes {
+				return fmt.Errorf("the inputs are over %d GB", queue.MaxInputBytes>>30)
 			}
 			rel, _ := filepath.Rel(base, src)
 			out := filepath.Join(dst, rel)

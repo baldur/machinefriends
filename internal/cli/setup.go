@@ -17,13 +17,6 @@ import (
 	"github.com/baldur/machinefriends/internal/worker"
 )
 
-const agentLabel = "com.machinefriends.worker"
-
-func launchAgentPath() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, "Library", "LaunchAgents", agentLabel+".plist")
-}
-
 // launchAgent is the LaunchAgent that keeps the worker running from login:
 // in the background, restarted if it stops, with Homebrew's tools on PATH
 // (ollama, git, the AWS CLI) since launchd starts with a bare one.
@@ -40,7 +33,7 @@ func launchAgent(binary, home, mfHome string) string {
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>` + agentLabel + `</string>
+	<string>` + config.AgentLabel + `</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>` + esc(binary) + `</string>
@@ -96,33 +89,33 @@ func cliWorker(args []string) error {
 			fmt.Print(plist)
 			return nil
 		}
-		if err := os.MkdirAll(filepath.Dir(launchAgentPath()), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(config.LaunchAgentPath()), 0755); err != nil {
 			return err
 		}
 		if err := os.MkdirAll(config.Home(), 0755); err != nil {
 			return err
 		}
-		if err := config.WriteFileAtomic(launchAgentPath(), []byte(plist)); err != nil {
+		if err := config.WriteFileAtomic(config.LaunchAgentPath(), []byte(plist)); err != nil {
 			return err
 		}
-		launchctl("bootout", domain()+"/"+agentLabel) // not loaded yet is fine
-		if err := launchctl("bootstrap", domain(), launchAgentPath()); err != nil {
+		launchctl("bootout", domain()+"/"+config.AgentLabel) // not loaded yet is fine
+		if err := launchctl("bootstrap", domain(), config.LaunchAgentPath()); err != nil {
 			return err
 		}
-		ui.Say("installed %s\nthe worker runs %s in the background from now on, and at every login\ncheck on it with: machinefriends status\n", launchAgentPath(), bin)
+		ui.Say("installed %s\nthe worker runs %s in the background from now on, and at every login\ncheck on it with: machinefriends status\n", config.LaunchAgentPath(), bin)
 		return nil
 	case "uninstall":
-		launchctl("bootout", domain()+"/"+agentLabel)
-		if err := os.Remove(launchAgentPath()); err != nil && !os.IsNotExist(err) {
+		launchctl("bootout", domain()+"/"+config.AgentLabel)
+		if err := os.Remove(config.LaunchAgentPath()); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		ui.Say("the worker no longer starts at login (queued tasks stay queued)\n")
 		return nil
 	case "restart":
-		if _, err := os.Stat(launchAgentPath()); err != nil {
+		if _, err := os.Stat(config.LaunchAgentPath()); err != nil {
 			return errors.New("no LaunchAgent installed: machinefriends worker install")
 		}
-		if err := launchctl("kickstart", "-k", domain()+"/"+agentLabel); err != nil {
+		if err := launchctl("kickstart", "-k", domain()+"/"+config.AgentLabel); err != nil {
 			return err
 		}
 		ui.Say("worker restarted\n")

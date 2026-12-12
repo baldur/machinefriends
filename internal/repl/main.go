@@ -23,7 +23,6 @@ import (
 )
 
 const (
-	version     = "0.12.0"
 	historyFile = config.StateDir + "/repl_history"
 )
 
@@ -90,7 +89,7 @@ func Main() {
 			printHelp()
 			return
 		case "--version", "-v":
-			fmt.Printf("machinefriends %s\n", version)
+			fmt.Printf("machinefriends %s\n", config.Version)
 			return
 		default:
 			if strings.HasPrefix(args[i], "-") {
@@ -160,7 +159,7 @@ func runREPL(sess *session.Session) {
 	}
 	ui.Current = ui.NewPlainUI(line)
 
-	fmt.Printf("\n  %sMachineFriends v%s%s | slots: ", ui.ColorBold, version, ui.ColorReset)
+	fmt.Printf("\n  %sMachineFriends v%s%s | slots: ", ui.ColorBold, config.Version, ui.ColorReset)
 	for i, a := range sess.Slots {
 		if i > 0 {
 			fmt.Print(", ")

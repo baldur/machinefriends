@@ -28,16 +28,20 @@ Packages, lowest first (a package only imports the ones above it):
   orders, a model per stage), run-task (one stage of one task), pipeline.go
   (understand, confirm, evaluate, diff warnings, verdict and confidence),
   data.go (data tasks: inputs, images, per-item results, sampled evaluation,
-  two passes), busy detection, model health
+  two passes), busy detection, model health, lease.go (granting leases),
+  capabilities.go (what the installation offers; capabilities.json)
 - internal/session: slots, @targets, chat sends, shared transcript, queueing
   agent-slot messages, guide mode (read-only tools, MachineFriends' docs),
   save/load
 - internal/cli: subcommands (submit, queue, show, wait, worker, ...), the JSON
-  result envelope and exit codes, input copying, mark and calibration
+  result envelope and exit codes, input copying, mark and calibration,
+  clients.go (capabilities and lease, for other programs)
 - internal/repl: flags and startup, slash commands, the side-by-side TUI, the
   guide's reference text and /ask
 - internal/testkit: test helpers (fake Ollama, capture UI, temp MF_HOME, git repo)
 - main.go: calls repl.Main; docs/docs.go embeds docs/*.md for the guide
+- docs/clients.md: the client contract (config.ContractVersion): change it
+  only by adding fields, and bump the minor version when you do;
 - docs/worklist.md: the worker and the queue (the main documentation);
   docs/chores.md: recurring work on the person's own things (chore
   manifests, the seam: gather, data task, collect or apply)

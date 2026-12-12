@@ -41,6 +41,7 @@ const (
 	KindChat    = "chat"    // a question; the answer is the result
 	KindCommand = "command" // run a command (e.g. a chore's tick) when the machine is free
 	KindData    = "data"    // work on input files (text or images); results are files
+	KindLease   = "lease"   // a turn on the machine for another program's own GPU work
 )
 
 // Pipeline stages. A task (other than a command) goes through them in
@@ -127,6 +128,7 @@ type Task struct {
 	WaitFor     string    `json:"wait_for,omitempty"` // don't start before this task has finished, however it ended
 	Backlog     *Backlog  `json:"backlog,omitempty"`  // what a command reported is left of its work
 	Next        string    `json:"next,omitempty"`     // a command's request to its standing order: "now", or a task ID to run after
+	Lease       *Lease    `json:"lease,omitempty"`    // for KindLease
 	Created     time.Time `json:"created"`
 	Updated     time.Time `json:"updated"`
 	PID         int       `json:"pid,omitempty"`
@@ -190,6 +192,20 @@ func (t *Task) Cost() float64 {
 }
 
 // Finished reports whether the task needs no more scheduling.
+// MaxInputBytes limits the input files of one data task.
+const MaxInputBytes = 2 << 30
+
+// Lease is a turn on the machine for a program MachineFriends doesn't run
+// itself (`machinefriends lease -- CMD`): the worker grants it like a local
+// task, the lease process runs CMD, and the turn ends when that exits.
+type Lease struct {
+	MemoryBytes int64     `json:"memory_bytes,omitempty"` // memory CMD expects to use
+	Minutes     float64   `json:"minutes"`                // CMD is stopped after this long
+	Now         bool      `json:"now,omitempty"`          // don't wait for the person to step away
+	ClientPID   int       `json:"client_pid"`             // the lease process, watched by the worker
+	Granted     time.Time `json:"granted,omitempty"`
+}
+
 // Backlog is how much work a recurring command says it has left.
 type Backlog struct {
 	Remaining int    `json:"remaining"`

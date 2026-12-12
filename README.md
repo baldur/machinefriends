@@ -74,8 +74,13 @@ machinefriends chore add ~/code/my-chores/folder-labels        # recurring work 
 machinefriends usage --since 7d                                # how busy it kept the Mac
 ```
 
-Scripts and other agents can submit work too: `submit --wait --json` returns
-the verdict, confidence and evidence as JSON, with exit codes.
+Other programs and agents on the Mac can use it too:
+`machinefriends capabilities --json` says what it offers and whether the
+worker is running, `submit --json` queues work and returns the verdict,
+confidence and evidence as JSON with exit codes, and `machinefriends lease
+-- CMD` gives a program's own GPU work (embeddings, transcription) a turn on
+the machine, so it doesn't fight the worker for memory. See
+[docs/clients.md](docs/clients.md).
 
 ## The REPL: try models, learn the tool
 
@@ -101,6 +106,8 @@ machinefriends                      # in a project directory
 - [docs/chores.md](docs/chores.md): recurring work on your own things, and
   [examples/chores/folder-labels](examples/chores/folder-labels), a complete
   small chore to copy.
+- [docs/clients.md](docs/clients.md): the contract for other programs:
+  capabilities, submit and show as JSON, exit codes, leases.
 - [AGENTS.md](AGENTS.md): code layout and conventions, for working on
   MachineFriends itself.
 

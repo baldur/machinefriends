@@ -26,24 +26,26 @@ import (
 // to MachineFriends with `machinefriends submit`.
 
 var Subcommands = map[string]func(args []string) error{
-	"submit":      Submit,
-	"queue":       Queue,
-	"ls":          Queue,
-	"show":        Show,
-	"mark":        Mark,
-	"calibration": Calibration,
-	"wait":        Wait,
-	"cancel":      Cancel,
-	"retry":       Retry,
-	"answer":      Answer,
-	"apply":       Apply,
-	"discard":     Discard,
-	"status":      Status,
-	"spend":       Spend,
-	"usage":       UsageCmd,
-	"chore":       Chore,
-	"worker":      cliWorker,
-	"run-task":    cliRunTask,
+	"submit":       Submit,
+	"queue":        Queue,
+	"ls":           Queue,
+	"show":         Show,
+	"mark":         Mark,
+	"calibration":  Calibration,
+	"wait":         Wait,
+	"cancel":       Cancel,
+	"retry":        Retry,
+	"answer":       Answer,
+	"apply":        Apply,
+	"discard":      Discard,
+	"status":       Status,
+	"spend":        Spend,
+	"usage":        UsageCmd,
+	"chore":        Chore,
+	"capabilities": CapabilitiesCmd,
+	"lease":        Lease,
+	"worker":       cliWorker,
+	"run-task":     cliRunTask,
 }
 
 const QueueHelp = `work queue:
@@ -68,7 +70,8 @@ const QueueHelp = `work queue:
       --set ROLE.K=V     a sampling setting for one role, e.g. --set execute.temp=0.9
                          (roles: understand, confirm, execute, evaluate; repeatable)
       --wait             wait for the verdict, then print the task (exit code below)
-      --json             with --wait: print the result as JSON (progress on stderr)
+      --json             print the task as JSON on stdout, at once (with --wait: the
+                         result); messages go to stderr. See docs/clients.md
       --timeout MIN      with --wait: give up waiting after this many minutes
       a task of "-" reads it from stdin
   machinefriends wait ID [--json] [--timeout MIN]   wait for a task's verdict
@@ -98,6 +101,19 @@ const QueueHelp = `work queue:
   machinefriends chore add PATH          run a chore (a project with a "chore" block in its
                                          .machinefriends.json) as a standing order
   machinefriends chore [list|on|off|remove NAME]
+
+for other programs (docs/clients.md):
+  machinefriends capabilities [--json]   what this installation offers, and whether the worker runs
+  machinefriends lease [flags] -- CMD    wait for a turn on the machine, run CMD, end the turn on exit
+      --memory 8G        memory CMD needs (models are unloaded to make room)
+      --minutes N        stop CMD after this long (default 30)
+      --now              don't wait for you to step away, only for the running local task
+      --priority N       higher goes first (default $MF_PRIORITY or 0)
+      --source NAME      who it counts against in fair shares (default $MF_SOURCE or lease:CMD)
+      --wait-max MIN     give up (exit 7) if no turn comes within this long
+      --report FILE      write the outcome as JSON
+      exit code: CMD's own; 8 no worker running (CMD not run), 6 ended before its
+      turn, 7 no turn within --wait-max or CMD hit --minutes
 `
 
 func Submit(args []string) error {
@@ -289,6 +305,13 @@ func Submit(args []string) error {
 		say("%s\n", "note: no worker is running; start one with `machinefriends worker`")
 	}
 	if !wait {
+		if asJSON {
+			for _, id := range ids {
+				if t, err := queue.Read(id); err == nil {
+					printJSON(t)
+				}
+			}
+		}
 		return nil
 	}
 	worst := 0
@@ -586,6 +609,9 @@ func Retry(args []string) error {
 	t, err := queue.Find(args[0])
 	if err != nil {
 		return err
+	}
+	if t.Kind == queue.KindLease {
+		return errors.New("a lease belongs to the program that asked for it; it can't be retried")
 	}
 	stronger, strength := false, 0
 	for i := 1; i < len(args); i++ {

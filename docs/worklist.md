@@ -453,6 +453,14 @@ actually tries; each is still evaluated), and
 `machinefriends queue` / `show` give the outcome, time, tokens and cost of each,
 with a branch per model to diff.
 
+## Other programs
+
+Other programs on the Mac can find MachineFriends (`capabilities --json`,
+or `~/.machinefriends/capabilities.json`), queue work and read results as
+JSON, and get a turn on the machine for GPU work MachineFriends doesn't do
+itself (`machinefriends lease -- CMD`; leases count toward fair shares and
+show in the queue). The contract is in [clients.md](clients.md).
+
 ## Files
 
 ```
@@ -463,6 +471,7 @@ with a branch per model to diff.
   spend.jsonl        every cloud call: model, tokens, cost
   health.json        models on cooldown and why
   worker.json        the worker's heartbeat, machine state and budget (read by the TUI)
+  capabilities.json  what this installation offers other programs (docs/clients.md)
   worker.log         the worker's decisions
 ```
 

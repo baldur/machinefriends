@@ -57,6 +57,7 @@ type RunningTask struct {
 	spec    config.ModelSpec
 	cloud   bool
 	adopted bool // started by an earlier worker; watched by polling its pid
+	lease   bool // a lease: the client's own process, watched by its pid
 }
 
 type exitMsg struct {
@@ -72,6 +73,7 @@ type Worker struct {
 	started time.Time
 
 	lastSample time.Time // machine samples for `machinefriends usage`
+	lastFree   time.Time // when the machine was last free, for capabilities
 }
 
 func (w *Worker) logf(format string, args ...any) {
@@ -134,6 +136,11 @@ func RunWorker(once bool) error {
 			}
 			w.logf("worker stopping; %d running task(s) asked to pause", len(w.Running))
 			os.Remove(workerStatePath())
+			if cfg, err := config.Load(); err == nil {
+				if data, err := json.MarshalIndent(BuildCapabilities(cfg, WorkerState{}, false, w.lastFree), "", "  "); err == nil {
+					config.WriteFileAtomic(capsPath(), data)
+				}
+			}
 			return nil
 		case <-time.After(poll):
 		}
@@ -150,6 +157,10 @@ func (w *Worker) saveState(cfg config.Config, m MachineState) {
 	if data, err := json.MarshalIndent(st, "", "  "); err == nil {
 		config.WriteFileAtomic(workerStatePath(), data)
 	}
+	if !m.Busy {
+		w.lastFree = st.Heartbeat
+	}
+	w.writeCapabilities(cfg, st)
 }
 
 func (w *Worker) reap(id string, pid int) {
@@ -158,6 +169,10 @@ func (w *Worker) reap(id string, pid int) {
 		return // an exit from an older process of this task
 	}
 	delete(w.Running, id)
+	if rt.lease {
+		w.endLease(id, pid, "the lease program exited without ending its lease")
+		return
+	}
 	queue.Update(id, func(t *queue.Task) error {
 		if t.Status != queue.StatusRunning || t.PID != pid {
 			return ErrSkip // the process recorded its outcome
@@ -190,13 +205,22 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 
 	// Adopted task processes are watched by pid.
 	for id, rt := range w.Running {
-		if rt.adopted && !isTaskProcess(rt.pid, id) {
+		if rt.lease && !processAlive(rt.pid) || rt.adopted && !rt.lease && !isTaskProcess(rt.pid, id) {
 			w.reap(id, rt.pid)
 		}
 	}
 	// Tasks still running from an earlier worker are adopted; tasks marked
 	// running with no process left are requeued.
 	for _, t := range tasks {
+		if t.Status == queue.StatusRunning && w.Running[t.ID] == nil && t.Kind == queue.KindLease {
+			if processAlive(t.PID) {
+				w.Running[t.ID] = &RunningTask{pid: t.PID, spec: leaseSpec, adopted: true, lease: true}
+				w.logf("adopted lease %s (pid %d)", t.ID, t.PID)
+			} else {
+				w.endLease(t.ID, t.PID, "the lease program exited while no worker was watching")
+			}
+			continue
+		}
 		if t.Status == queue.StatusRunning && w.Running[t.ID] == nil && t.PID != 0 && isTaskProcess(t.PID, t.ID) {
 			spec := config.ModelSpec{Name: "unknown"}
 			if a := t.LastAttempt(); a != nil {
@@ -235,10 +259,16 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 		}
 		if t.Control == "cancel" {
 			w.logf("cancelling %s", id)
-			syscall.Kill(-rt.pid, syscall.SIGTERM)
+			if rt.lease {
+				syscall.Kill(rt.pid, syscall.SIGTERM) // the client's process, not its group
+			} else {
+				syscall.Kill(-rt.pid, syscall.SIGTERM)
+			}
 			continue
 		}
-		if !rt.cloud && m.Busy && t.Control == "" {
+		// A lease is another program's work: it can't be paused, which is
+		// why it has a time limit.
+		if !rt.cloud && !rt.lease && m.Busy && t.Control == "" {
 			w.logf("pausing %s: %s", id, m)
 			queue.Update(id, func(t *queue.Task) error { t.Control = "pause"; return nil })
 		}
@@ -310,6 +340,13 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 			w.SetNote(t, status, note)
 			continue
 		}
+		if t.Kind == queue.KindLease {
+			if w.grantLease(t, m) {
+				started++
+				local++
+			}
+			continue
+		}
 		if t.Kind == queue.KindCommand {
 			// The command may run its own model (and may check that no
 			// other model is loaded), so make room first.
@@ -365,6 +402,15 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 			return nil, queue.StatusQueued, "waiting for the running local task"
 		}
 		return &config.ModelSpec{Name: "command", Model: "command"}, "", ""
+	}
+	if t.Kind == queue.KindLease {
+		switch {
+		case m.Busy && (t.Lease == nil || !t.Lease.Now):
+			return nil, queue.StatusQueued, busyNote
+		case !localFree:
+			return nil, queue.StatusQueued, "waiting for the running local task"
+		}
+		return &leaseSpec, "", ""
 	}
 
 	cloudOK := queue.CloudAllowed(t, cfg) && !time.Now().Before(t.CloudAfter)
@@ -828,6 +874,8 @@ var ErrSkip = errors.New("skipped")
 
 // isTaskProcess checks that pid is really the task process for id, so a
 // reused pid (after a reboot) is never adopted or signalled.
+func processAlive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
+
 func isTaskProcess(pid int, id string) bool {
 	if pid <= 0 || syscall.Kill(pid, 0) != nil {
 		return false
