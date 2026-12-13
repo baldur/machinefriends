@@ -624,9 +624,10 @@ func runEvaluateItems(ctx context.Context, t *queue.Task, spec config.ModelSpec,
 	}
 	ui.Current.Print(fmt.Sprintf("\nevaluation by %s: %s (%d/%d sampled items correct)\n", spec.Name, verdict, correct, len(j.Items)))
 
-	// A rejection goes to a stronger executor, from scratch, while there is one.
+	// A rejection goes to a stronger executor, from scratch, while the task
+	// may use one; otherwise it is final and the results stay.
 	stronger := strengthOf(cfg, t.Executor) + 1
-	redo := verdict == queue.VerdictRejected && stronger <= cfg.MaxStrength()
+	redo := verdict == queue.VerdictRejected && stronger <= MaxStrengthFor(cfg, t)
 	if redo {
 		for i := range t.Passes {
 			os.Remove(resultsPath(t.ID, i))

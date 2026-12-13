@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/testkit"
 	"github.com/baldur/machinefriends/internal/ui"
@@ -60,5 +61,28 @@ func TestRevertUndoesAnAutoAppliedChange(t *testing.T) {
 	queue.Add(plain)
 	if err := Revert([]string{plain.ID}); err == nil || !strings.Contains(err.Error(), "wasn't applied by MachineFriends") {
 		t.Errorf("only auto-applied changes: %v", err)
+	}
+}
+
+// A task escalated past every model it may use (local-only, the cloud
+// stronger) is retried on the strongest it may use instead of staying
+// blocked; asking for a stronger one says there is none.
+func TestRetryComesBackToTheStrongestModelTheTaskMayUse(t *testing.T) {
+	cfg := testkit.Home(t)
+	testkit.UseCapture(t)
+	cfg.Models = []config.ModelSpec{testkit.Spec("big", 3, false), testkit.Spec("cloud", 4, true)}
+	config.Save(cfg)
+	task := &queue.Task{Kind: queue.KindData, Prompt: "summarise", Project: t.TempDir(), Cloud: "never", Status: queue.StatusBlocked,
+		MinStrength: 4, Assessed: true, Attempts: []queue.Attempt{{Role: queue.StageExecute, Model: "big", Outcome: "executed"}}}
+	queue.Add(task)
+	if err := Retry([]string{task.ID, "--stronger"}); err == nil || !strings.Contains(err.Error(), "no stronger model") {
+		t.Errorf("--stronger: there is none it may use: %v", err)
+	}
+	if err := Retry([]string{task.ID}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := queue.Read(task.ID)
+	if got.Status != queue.StatusQueued || got.MinStrength != 3 {
+		t.Errorf("queued again for the strongest local model: %s needs %d", got.Status, got.MinStrength)
 	}
 }

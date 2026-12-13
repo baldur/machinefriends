@@ -123,6 +123,31 @@ func TestRejectionByTheStrongestModelFails(t *testing.T) {
 	}
 }
 
+// A local-only task can't use the cloud's stronger models: a rejection by
+// the strongest local one is final, as if no stronger model existed,
+// instead of leaving the task blocked for good.
+func TestALocalOnlyRejectionIsFinal(t *testing.T) {
+	repo := testkit.GitRepo(t)
+	cfg := testkit.Home(t)
+	cfg.Models = []config.ModelSpec{{Name: "fake", Model: "fakemodel", Strength: 2, Ctx: 8000}, testkit.Spec("strongcloud", 4, true)}
+	config.Save(cfg)
+	testkit.StartFake(t, "fakemodel", msg(writeA), msg(`{"verdict":"reject","summary":"not what was asked"}`))
+	testkit.UseCapture(t)
+	task := &queue.Task{Prompt: "add a.txt", Project: repo, Assessed: true, Cloud: "never"}
+	queue.Add(task)
+	got, _ := runMore(t, task.ID)
+	if got.Status != queue.StatusFailed || got.Verdict != queue.VerdictRejected || got.MinStrength > 2 {
+		t.Fatalf("local-only, no stronger local model: rejected, not escalated: %s %s needs %d (%s)", got.Status, got.Verdict, got.MinStrength, got.Note)
+	}
+	if !strings.Contains(got.Note, "not what was asked") {
+		t.Errorf("the checker's reason is kept: %q", got.Note)
+	}
+	cloudOK := &queue.Task{Prompt: "add a.txt", Cloud: "allow"}
+	if MaxStrengthFor(cfg, cloudOK) != 4 || MaxStrengthFor(cfg, task) != 2 {
+		t.Errorf("max strength: cloud allowed %d, local-only %d", MaxStrengthFor(cfg, cloudOK), MaxStrengthFor(cfg, task))
+	}
+}
+
 func TestInspectDiffFlagsGamedChecks(t *testing.T) {
 	diff := `--- a/x_test.go
 +++ b/x_test.go

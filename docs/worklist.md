@@ -84,7 +84,8 @@ understand ──► confirm ──► execute ──► evaluate ──► verd
 
 **The verdict.** A finished task has a verdict, `accepted`, `uncertain`
 (still had problems after the revisions, or the evaluation was unreadable) or
-`rejected` (no stronger model was left), with a **confidence** and the
+`rejected` (no stronger model was left that the task may use: a local-only
+task stops at the strongest local model; its result is kept), with a **confidence** and the
 **evidence** behind it. The confidence is worked out from what happened, not
 from what the models say about themselves: a second model agreeing on the
 contract, an evaluator from another family, the checks passing, fewer

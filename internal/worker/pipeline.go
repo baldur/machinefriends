@@ -173,7 +173,11 @@ type understanding struct {
 func understandPrompt(t *queue.Task, spec config.ModelSpec, cfg config.Config) string {
 	var b strings.Builder
 	b.WriteString("You are the first step of a task pipeline. Do NOT do the task now. Decide whether you understand it well enough to say exactly what a correct result is, and write that down as a contract. Other models will do the task against your contract and check the result against its success criteria.\n\n")
-	fmt.Fprintf(&b, "You are %q, capability %d on a scale of 1 to %d. Stronger models are available, so handing a task up is a good, normal outcome.\n\n", spec.Name, spec.Strength, cfg.MaxStrength())
+	if top := MaxStrengthFor(cfg, t); spec.Strength < top {
+		fmt.Fprintf(&b, "You are %q, capability %d on a scale of 1 to %d. Stronger models are available, so handing a task up is a good, normal outcome.\n\n", spec.Name, spec.Strength, top)
+	} else {
+		fmt.Fprintf(&b, "You are %q, the strongest model this task may use, so do not hand it up: understand it as well as you can, and ask a question if you must.\n\n", spec.Name)
+	}
 	b.WriteString(kindContext(t))
 	if t.Objection != "" {
 		b.WriteString("\nAn earlier contract for this task was turned down by a reviewer: " + t.Objection + "\nTake that into account.\n")
@@ -249,8 +253,8 @@ func runUnderstand(ctx context.Context, t *queue.Task, spec config.ModelSpec, cf
 	case "escalate":
 		return stageResult{"escalate", d.Reason, func(t *queue.Task) {
 			t.UnderstandMin = max(t.UnderstandMin, spec.Strength+1)
-			if t.UnderstandMin > cfg.MaxStrength() {
-				t.Status, t.Note = queue.StatusBlocked, "no model strong enough to understand it: "+d.Reason
+			if t.UnderstandMin > MaxStrengthFor(cfg, t) {
+				t.Status, t.Note = queue.StatusBlocked, "no model this task may use is strong enough to understand it: "+d.Reason
 				return
 			}
 			t.Status, t.Note = queue.StatusQueued, fmt.Sprintf("needs strength %d+ to understand: %s", t.UnderstandMin, d.Reason)
@@ -323,7 +327,7 @@ func runConfirm(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg c
 		}
 		t.Rounds[queue.StageConfirm]++
 		stronger := max(t.UnderstandMin, strengthOf(cfg, t.Understood)+1)
-		if t.Rounds[queue.StageConfirm] >= 2 || stronger > cfg.MaxStrength() {
+		if t.Rounds[queue.StageConfirm] >= 2 || stronger > MaxStrengthFor(cfg, t) {
 			q := c.Question
 			if q == "" {
 				q = "The models disagree about what this task is: " + objection + ". What exactly should the result be?"
@@ -540,15 +544,18 @@ func runEvaluate(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg 
 			t.Stage, t.Status, t.Note = queue.StageExecute, queue.StatusQueued, fmt.Sprintf("sent back by %s (revision %d of %d)", spec.Name, t.Rounds["revise"], cfg.Worker.MaxRevisions)
 		}}
 	}
-	// reject: a stronger executor starts over, if there is one.
+	// reject: a stronger executor starts over, if the task may use one;
+	// otherwise the rejection is final and the result stays for the
+	// submitter to see.
 	stronger := strengthOf(cfg, t.Executor) + 1
-	if stronger <= cfg.MaxStrength() && t.Kind == queue.KindAgent && t.Branch != "" && t.Base != "" {
+	top := MaxStrengthFor(cfg, t)
+	if stronger <= top && t.Kind == queue.KindAgent && t.Branch != "" && t.Base != "" {
 		RemoveWorktree(t)
 		tools.RunGit(t.Project, "branch", "-f", t.Branch, t.Base)
 	}
 	return stageResult{"rejected", e.Summary, func(t *queue.Task) {
 		addReview(t)
-		if stronger > cfg.MaxStrength() {
+		if stronger > top {
 			finish(t, queue.VerdictRejected)
 			return
 		}

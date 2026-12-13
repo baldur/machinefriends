@@ -22,7 +22,7 @@ import (
 // Exit codes of `submit --wait` and `wait`.
 const (
 	ExitAccepted   = 0 // the result passed evaluation
-	ExitRejected   = 3 // the evaluators rejected it and no stronger model was left
+	ExitRejected   = 3 // the evaluators rejected it and no stronger model it may use was left
 	ExitUncertain  = 4 // a result, but evaluation didn't settle (see evidence)
 	ExitNeedsInput = 5 // a question for you: answer ID "..."
 	ExitNotDone    = 6 // failed, blocked or cancelled without a verdict

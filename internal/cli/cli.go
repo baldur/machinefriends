@@ -577,9 +577,19 @@ func retryTask(t *queue.Task, stronger bool) (*queue.Task, error) {
 		}
 		t.Verdict, t.Confidence, t.Evidence, t.Feedback = "", 0, nil, ""
 		delete(t.Rounds, "revise")
+		cfg, _ := config.Load()
+		top := worker.MaxStrengthFor(cfg, t)
 		if stronger {
+			if top > 0 && strongestWorked(t)+1 > top {
+				return fmt.Errorf("no stronger model than strength %d may work on it (local-only, or none is configured)", top)
+			}
 			t.MinStrength = max(t.MinStrength, strongestWorked(t)+1)
 			t.Assessed = false
+		}
+		// A task escalated past every model it may use runs again on the
+		// strongest one it may use, instead of staying blocked.
+		if top > 0 && t.MinStrength > top {
+			t.MinStrength = top
 		}
 		return nil
 	})
@@ -592,7 +602,7 @@ func strongestWorked(t *queue.Task) int {
 	s := 1
 	for _, a := range t.Attempts {
 		switch a.Outcome {
-		case "review", "done", "stuck", "escalate", "timeout", "paused":
+		case "executed", "review", "done", "stuck", "escalate", "timeout", "paused":
 			if spec, ok := cfg.Spec(a.Model); ok {
 				s = max(s, spec.Strength)
 			}

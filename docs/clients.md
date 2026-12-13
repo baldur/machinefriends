@@ -145,7 +145,7 @@ Fields covered by the contract (others may appear):
 | code | meaning |
 |---|---|
 | 0 | accepted |
-| 3 | rejected (no stronger model was left) |
+| 3 | rejected: no stronger model was left that the task may use (with `--local-only`, the strongest local one); `result` and `evidence` are kept |
 | 4 | uncertain: a result, but the checks didn't settle; read `evidence` |
 | 5 | needs input: a question for the person |
 | 6 | failed, blocked or cancelled, without a verdict |

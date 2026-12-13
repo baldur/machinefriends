@@ -247,8 +247,8 @@ func applyOutcome(t *queue.Task, outcome, summary string, spec config.ModelSpec,
 	case "escalate", "stuck":
 		// Needs a stronger model. If there is none, a person has to look.
 		t.MinStrength = max(t.MinStrength, spec.Strength+1)
-		if t.MinStrength > cfg.MaxStrength() {
-			t.Status, t.Note = queue.StatusBlocked, "no model strong enough is configured: "+summary
+		if t.MinStrength > MaxStrengthFor(cfg, t) {
+			t.Status, t.Note = queue.StatusBlocked, "no model this task may use is strong enough: "+summary
 		} else {
 			t.Status, t.Note = queue.StatusQueued, fmt.Sprintf("needs strength %d+: %s", t.MinStrength, summary)
 		}
