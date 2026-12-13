@@ -286,9 +286,8 @@ func loadQueue() queueMsg {
 	if len(tasks) == 0 {
 		b.WriteString("  the queue is empty\n")
 	} else {
-		b.WriteString(cli.QueueHeader() + "\n")
+		b.WriteString(cli.QueueText(tasks, cli.QueueView{Collapse: true}, time.Now()))
 		for _, t := range tasks {
-			b.WriteString(cli.TaskLine(t) + "\n")
 			counts[t.Status]++
 		}
 	}

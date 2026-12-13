@@ -3,25 +3,26 @@ module github.com/baldur/machinefriends
 go 1.26.0
 
 require (
+	github.com/aws/aws-sdk-go-v2 v1.49.0
+	github.com/aws/aws-sdk-go-v2/config v1.33.26
+	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.64.3
 	github.com/charmbracelet/bubbles v1.0.1
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/x/ansi v0.11.6
 	github.com/mattn/go-isatty v0.0.20
 	github.com/peterh/liner v1.2.3
+	golang.org/x/sys v0.48.0
 )
 
 require (
 	github.com/atotto/clipboard v0.1.4 // indirect
-	github.com/aws/aws-sdk-go-v2 v1.49.0 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.29 // indirect
-	github.com/aws/aws-sdk-go-v2/config v1.33.26 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.7 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.12 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.15 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.15 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.15 // indirect
-	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.64.3 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.27 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.15 // indirect
 	github.com/aws/aws-sdk-go-v2/service/signin v1.14.3 // indirect
@@ -45,6 +46,5 @@ require (
 	github.com/muesli/termenv v0.16.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
-	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.3.8 // indirect
 )

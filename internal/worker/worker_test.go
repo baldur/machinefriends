@@ -716,6 +716,12 @@ func TestABlockedTaskNamesModelsKeptForImages(t *testing.T) {
 	if s != nil || status != queue.StatusBlocked || !strings.Contains(note, "strong would do, but is set to vision_only") {
 		t.Errorf("the note says why the strong model was passed over: %v %q %q", s, status, note)
 	}
+	local := *task
+	local.Cloud = "never"
+	if _, status, note := chooseModel(&local, cfg, MachineState{}, 1, true, true, 0); status != queue.StatusBlocked ||
+		strings.Contains(note, "vision_only") || !strings.Contains(note, "local-only") {
+		t.Errorf("a local-only task can't use the cloud model anyway, so the note says local-only: %q", note)
+	}
 	strong.VisionOnly = false
 	cfg.Models[1] = strong
 	if s, _, _ := chooseModel(task, cfg, MachineState{}, 1, true, true, 0); s == nil || s.Name != "strong" {

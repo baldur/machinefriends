@@ -13,6 +13,7 @@ import (
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/testkit"
 	"github.com/baldur/machinefriends/internal/tools"
+	"github.com/baldur/machinefriends/internal/ui"
 	"github.com/baldur/machinefriends/internal/worker"
 )
 
@@ -144,15 +145,84 @@ func runQueued(t *testing.T, task *queue.Task, model string, replies ...llm.Mess
 }
 
 func TestListingsShowWhenTasksWereMade(t *testing.T) {
-	made := time.Date(time.Now().Year(), 3, 4, 9, 5, 0, 0, time.Local)
-	line := TaskLine(&queue.Task{ID: "x", Status: queue.StatusQueued, Title: "sort photos", Created: made, Updated: made})
-	if !strings.Contains(line, "Mar  4 09:05") {
-		t.Errorf("a task line has its date: %q", line)
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 9, 5, 0, 0, time.Local)
+	line := TaskLine(&queue.Task{ID: "x", Status: queue.StatusQueued, Title: "sort photos", Created: today, Updated: today})
+	if !strings.Contains(line, "09:05") {
+		t.Errorf("a task made today shows its time: %q", line)
 	}
-	if got := When(made.AddDate(-1, 0, 0)); got != fmt.Sprintf("%d-03-04", made.Year()-1) {
+	earlier := time.Date(now.Year(), 1, 1, 9, 5, 0, 0, time.Local)
+	if now.YearDay() == 1 {
+		earlier = earlier.AddDate(-1, 0, 0)
+	}
+	if got := When(earlier); got != "Jan 1" && got != fmt.Sprintf("%d-01-01", earlier.Year()) {
+		t.Errorf("an earlier day shows the date: %q", got)
+	}
+	if got := When(today.AddDate(-1, 0, 0)); got != fmt.Sprintf("%d-%02d-%02d", now.Year()-1, now.Month(), now.Day()) {
 		t.Errorf("older than this year shows the year: %q", got)
 	}
-	if !strings.Contains(describeTask(&queue.Task{Created: made, Updated: made}), "created Mar  4 09:05") {
-		t.Error("show says when it was made")
+	made := time.Date(now.Year(), 3, 4, 9, 5, 0, 0, time.Local)
+	if !strings.Contains(describeTask(&queue.Task{Created: made, Updated: made}), "created Mar 4 09:05") {
+		t.Error("show says when it was made, with the time")
+	}
+}
+
+func TestTheLookIsShared(t *testing.T) {
+	for in, want := range map[time.Duration]string{45 * time.Second: "45s", 12 * time.Minute: "12m",
+		4*time.Hour + 43*time.Minute: "4h43m", 3 * time.Hour: "3h", 30 * time.Hour: "30h", 72 * time.Hour: "3d"} {
+		if got := dur(in); got != want {
+			t.Errorf("dur(%v) = %q, want %q", in, got, want)
+		}
+	}
+	for in, want := range map[float64]string{0: "$0.00", 0.004: "<$0.01", 0.123: "$0.12", 2: "$2.00"} {
+		if got := money(in); got != want {
+			t.Errorf("money(%v) = %q, want %q", in, got, want)
+		}
+	}
+	if num(24830) != "24,830" || num(7) != "7" || num(1234567) != "1,234,567" {
+		t.Error("thousands separators")
+	}
+	if got := ui.StripANSI(truncANSI(ui.ColorGreen+"accepted"+ui.ColorReset+" and more", 10)); got != "accepted …" {
+		t.Errorf("cutting keeps colours and counts only what shows: %q", got)
+	}
+	r := ui.StripANSI(row(Glyph(queue.StatusDone), "1213-125722-1514", "12:57", "s3", "s3-vault", strings.Repeat("note ", 40), 100))
+	if n := len([]rune(r)); n > 100 || !strings.HasPrefix(r, "  ✓ 1213-125722-1514  12:57   s3 ") {
+		t.Errorf("a row fits the width (%d): %q", n, r)
+	}
+}
+
+func TestQueueIsGroupedByWhatToDo(t *testing.T) {
+	now := time.Now()
+	ago := func(m int) time.Time { return now.Add(-time.Duration(m) * time.Minute) }
+	var tasks []*queue.Task
+	for i := 0; i < 5; i++ {
+		tasks = append(tasks, &queue.Task{ID: fmt.Sprintf("tick-%d", i), Title: "standing: gmail", Group: "standing:gmail",
+			Status: queue.StatusFailed, Note: "exit status 1", Created: ago(100 + i*30), Updated: ago(90 + i*30)})
+	}
+	tasks = append(tasks,
+		&queue.Task{ID: "ask", Title: "label photos", Status: queue.StatusNeedsInput, Note: "keep logos?", Created: ago(500)},
+		&queue.Task{ID: "run", Title: "refactor", Status: queue.StatusRunning, Created: ago(5)},
+		&queue.Task{ID: "w1", Title: "views", Status: queue.StatusQueued, Note: "waiting: you're using the computer", Created: ago(3)},
+		&queue.Task{ID: "w2", Title: "sweep", Status: queue.StatusQueued, Note: "waiting: you're using the computer", Created: ago(4)},
+		&queue.Task{ID: "old", Title: "old", Status: queue.StatusDone, Created: ago(3000), Updated: ago(3000)})
+	got := ui.StripANSI(QueueText(tasks, QueueView{Collapse: true, Width: 140}, now))
+	order := []string{"Needs you  1", "? ask", "Running  1", "▶ run", "Queued  2 · waiting: you're using the computer", "○ w1",
+		"Finished, last 24 h  5", "✗ tick-0", "gmail · 5 runs: 5 ✗ · last: exit status 1"}
+	at := 0
+	for _, want := range order {
+		i := strings.Index(got[at:], want)
+		if i < 0 {
+			t.Fatalf("%q missing or out of order in:\n%s", want, got)
+		}
+		at += i
+	}
+	if strings.Count(got, "waiting: you're using") != 1 {
+		t.Errorf("a reason every waiting task shares is said once:\n%s", got)
+	}
+	if strings.Contains(got, "tick-1") || strings.Contains(got, "old") {
+		t.Errorf("earlier runs collapse, old tasks are left out:\n%s", got)
+	}
+	if all := QueueText(tasks, QueueView{All: true, Width: 140}, now); !strings.Contains(all, "tick-1") || !strings.Contains(all, "old") {
+		t.Error("--all lists every task")
 	}
 }

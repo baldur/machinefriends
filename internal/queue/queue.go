@@ -158,6 +158,8 @@ type Task struct {
 	Passes        []string                  `json:"passes,omitempty"`         // models that did per-item passes (thorough: two)
 	Decision      string                    `json:"decision,omitempty"`       // the submitter's judgement: good or bad (apply, discard, mark)
 	Applied       time.Time                 `json:"applied,omitzero"`         // when apply ran (a data task's results handed to the project's apply command)
+	AppliedCommit string                    `json:"applied_commit,omitempty"` // the commit auto-apply made in the project
+	Reverted      string                    `json:"reverted,omitempty"`       // the commit that undid AppliedCommit
 	Checks        string                    `json:"checks,omitempty"`         // "passed", "none" (code tasks)
 	Reviews       []Review                  `json:"reviews,omitempty"`
 	Verdict       string                    `json:"verdict,omitempty"`
@@ -404,6 +406,26 @@ type ProjectConfig struct {
 	// must not change packages every project on the Mac installs.
 	SetupWritable []string `json:"setup_writable,omitempty"`
 	CheckMinutes  float64  `json:"check_minutes,omitempty"` // limit for the test check, default 2
+	// AutoApply lets the worker commit a code task's change to the project
+	// without waiting for review, when the task is accepted, its checks
+	// passed and its confidence is high enough. It never pushes. Absent:
+	// every change waits for `machinefriends apply`.
+	AutoApply *AutoApply `json:"auto_apply,omitempty"`
+}
+
+// AutoApply is a project's rule for committing changes by itself; {} takes
+// the defaults.
+type AutoApply struct {
+	MinConfidence float64 `json:"min_confidence,omitempty"` // default 0.8
+	Branch        string  `json:"branch,omitempty"`         // only while this branch is checked out
+}
+
+// Threshold is the confidence a change needs to be applied by itself.
+func (a AutoApply) Threshold() float64 {
+	if a.MinConfidence > 0 {
+		return a.MinConfidence
+	}
+	return 0.8
 }
 
 // SetupWritablePaths are SetupWritable with ~ expanded. A relative path, or

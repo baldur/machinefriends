@@ -12,6 +12,7 @@ import (
 	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/testkit"
+	"github.com/baldur/machinefriends/internal/ui"
 )
 
 func TestRoleSettings(t *testing.T) {
@@ -147,21 +148,26 @@ func TestQueueFilters(t *testing.T) {
 		{ID: "failed", Status: queue.StatusFailed, Updated: now},
 		{ID: "queued", Status: queue.StatusQueued, Updated: now},
 	}
-	ids := func(ts []*queue.Task) string {
+	ids := func(text string) string {
 		var out []string
-		for _, t := range ts {
-			out = append(out, t.ID)
+		for _, id := range []string{"done-new", "done-old", "failed", "queued"} {
+			if strings.Contains(text, id) {
+				out = append(out, id)
+			}
 		}
 		return strings.Join(out, " ")
 	}
-	if got := ids(filterTasks(tasks, true, 0, now)); got != "done-new done-old" {
+	if got := ids(QueueText(tasks, QueueView{All: true, Done: true, Width: 120}, now)); got != "done-new done-old" {
 		t.Errorf("--done = %s", got)
+	}
+	if got := ids(QueueText(tasks, QueueView{Width: 120}, now)); got != "done-new failed queued" {
+		t.Errorf("by default, the last day's finished tasks = %s", got)
 	}
 	week, err := parseSince("7d")
 	if err != nil || week != 7*24*time.Hour {
 		t.Fatalf("7d = %v %v", week, err)
 	}
-	if got := ids(filterTasks(tasks, true, week, now)); got != "done-new" {
+	if got := ids(QueueText(tasks, QueueView{All: true, Done: true, Since: week, Width: 120}, now)); got != "done-new" {
 		t.Errorf("--done --since 7d = %s", got)
 	}
 	for _, bad := range []string{"x", "0d", "-1h"} {
@@ -215,8 +221,9 @@ func TestStandingTextShowsGoalsAndShares(t *testing.T) {
 			Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-3 * time.Hour), Ended: now.Add(-2 * time.Hour)}}},
 		{Project: "/p/app", Status: queue.StatusDone, Updated: now, Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-time.Hour), Ended: now}}},
 	}
-	got := standingText(cfg, tasks, now)
-	for _, want := range []string{"label every photo: 30000 photos left (25% done)", "submitted 60 photos", "photos 1h0m0s (50%)", "app 1h0m0s (50%)"} {
+	got := ui.StripANSI(standingText(cfg, tasks, now, 160))
+	for _, want := range []string{"Standing orders  1", "✓ photos", "30 min", "30,000 photos · 25%", "1h 50%", "submitted 60 photos",
+		"Other work  1", "app", "1h 50%"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}

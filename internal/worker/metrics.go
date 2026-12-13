@@ -278,10 +278,10 @@ func count(n int) string {
 // UsageLine is the one-line summary for status.
 func UsageLine(u Usage) string {
 	if u.Measured == 0 {
-		return "usage: no samples yet (the worker records them every 30 s)"
+		return "no samples yet (the worker records them every 30 s)"
 	}
-	return fmt.Sprintf("usage, last %s: Mac free %s, working %s of it (%d%%), GPU %.0f%% while working, %s tokens generated",
-		hours(u.To.Sub(u.From)), hours(u.Free), hours(u.Working), pct(u.Working, u.Free), u.GPU, count(u.OutputTokens))
+	return fmt.Sprintf("Mac free %s, working %s of it (%d%%) · GPU %.0f%% while working · %s tokens generated",
+		hours(u.Free), hours(u.Working), pct(u.Working, u.Free), u.GPU, count(u.OutputTokens))
 }
 
 // UsageReport is the full report for `machinefriends usage`.

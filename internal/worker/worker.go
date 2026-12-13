@@ -74,6 +74,10 @@ type Worker struct {
 
 	lastSample time.Time // machine samples for `machinefriends usage`
 	lastFree   time.Time // when the machine was last free, for capabilities
+
+	autoTried map[string]time.Time // when auto-apply last looked at a task
+	inbox     *inboxWatch          // what the person has been told about
+	tasks     []*queue.Task        // as the last round of scheduling read them
 }
 
 func (w *Worker) logf(format string, args ...any) {
@@ -99,7 +103,8 @@ func RunWorker(once bool) error {
 		return errors.New("a worker is already running on this machine")
 	}
 	logFile, _ := os.OpenFile(filepath.Join(config.Home(), "worker.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	w := &Worker{Running: map[string]*RunningTask{}, exited: make(chan exitMsg, 16), Used: map[string]bool{}, log: logFile, started: time.Now()}
+	w := &Worker{Running: map[string]*RunningTask{}, exited: make(chan exitMsg, 16), Used: map[string]bool{}, log: logFile, started: time.Now(),
+		autoTried: map[string]time.Time{}}
 	w.logf("worker started (pid %d)", os.Getpid())
 
 	// Stopping the worker asks its tasks to pause at their next turn (their
@@ -115,6 +120,7 @@ func RunWorker(once bool) error {
 		}
 		machine := SampleMachine(cfg.Busy)
 		started := w.schedule(cfg, machine)
+		w.tellInbox(cfg.Worker.NoNotifications)
 		w.saveState(cfg, machine)
 		w.recordSample(machine)
 		if once && started == 0 && len(w.Running) == 0 {
@@ -198,6 +204,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 		w.logf("queue: %v", err)
 		return 0
 	}
+	w.tasks = tasks
 	byID := map[string]*queue.Task{}
 	for _, t := range tasks {
 		byID[t.ID] = t
@@ -277,6 +284,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 
 	if w.enqueueStanding(cfg, tasks) > 0 {
 		tasks, _ = queue.List()
+		w.tasks = tasks
 		byID = map[string]*queue.Task{}
 		for _, t := range tasks {
 			byID[t.ID] = t
@@ -289,6 +297,8 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 			w.finishSplit(t, byID)
 		}
 	}
+
+	w.autoApply(tasks)
 
 	// Candidates: queued tasks whose dependency has finished.
 	var waiting []*queue.Task
@@ -473,7 +483,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 		}
 	} else {
 		for _, s := range cfg.SortedModels() {
-			if s.Strength >= minS && !vision && s.VisionOnly {
+			if s.Strength >= minS && !vision && s.VisionOnly && (cloudOK || !s.Cloud()) {
 				keptForImages = append(keptForImages, s.Name)
 			}
 			if s.Strength < minS || !fits(s) || !usable(s) {
@@ -539,6 +549,8 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	case len(locals) == 0 && len(clouds) == 0 && len(keptForImages) > 0:
 		return nil, queue.StatusBlocked, fmt.Sprintf("needs strength %d; %s would do, but %s set to vision_only (images only) in %s",
 			minS, strings.Join(keptForImages, " and "), map[bool]string{true: "is", false: "are"}[len(keptForImages) == 1], config.Path())
+	case len(locals) == 0 && len(clouds) == 0 && !cloudOK:
+		return nil, queue.StatusBlocked, fmt.Sprintf("needs strength %d; no local model is that strong, and this task is local-only", minS)
 	case len(locals) == 0 && len(clouds) == 0:
 		return nil, queue.StatusBlocked, fmt.Sprintf("needs strength %d; no configured model is that strong", minS)
 	case needCloud && !cloudOK:

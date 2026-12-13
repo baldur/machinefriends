@@ -29,13 +29,16 @@ Packages, lowest first (a package only imports the ones above it):
   (understand, confirm, evaluate, diff warnings, verdict and confidence),
   data.go (data tasks: inputs, images, per-item results, sampled evaluation,
   two passes), busy detection, model health, lease.go (granting leases),
-  capabilities.go (what the installation offers; capabilities.json)
+  capabilities.go (what the installation offers; capabilities.json),
+  autoapply.go (committing accepted changes, revert), inbox.go (what needs
+  the person; notifications)
 - internal/session: slots, @targets, chat sends, shared transcript, queueing
   agent-slot messages, guide mode (read-only tools, MachineFriends' docs),
   save/load
 - internal/cli: subcommands (submit, queue, show, wait, worker, ...), the JSON
   result envelope and exit codes, input copying, mark and calibration,
-  clients.go (capabilities and lease, for other programs)
+  clients.go (capabilities and lease, for other programs), inbox.go (inbox,
+  revert)
 - internal/repl: flags and startup, slash commands, the side-by-side TUI, the
   guide's reference text and /ask
 - internal/testkit: test helpers (fake Ollama, capture UI, temp MF_HOME, git repo)

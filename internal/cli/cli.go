@@ -38,6 +38,8 @@ var Subcommands = map[string]func(args []string) error{
 	"answer":       Answer,
 	"apply":        Apply,
 	"discard":      Discard,
+	"inbox":        Inbox,
+	"revert":       Revert,
 	"status":       Status,
 	"spend":        Spend,
 	"usage":        UsageCmd,
@@ -78,8 +80,9 @@ const QueueHelp = `work queue:
       exit codes: 0 accepted, 3 rejected, 4 uncertain, 5 needs input (answer it),
       6 failed/blocked/cancelled, 7 timed out
   machinefriends queue [--all|--done] [--since 7d]
-                                         list tasks (finished ones from the last day;
-                                         --all everything, --done finished results only)
+                                         tasks by what to do: needs you, running, queued,
+                                         finished in the last day (a standing order's runs
+                                         on one line); --all every task, --done results only
   machinefriends show ID [--log|--json]  contract, verdict and evidence, attempts, result
   machinefriends mark ID good|bad        say whether a result was right (apply and
                                          discard count as good and bad by themselves)
@@ -91,6 +94,9 @@ const QueueHelp = `work queue:
   machinefriends apply ID                apply a reviewed task's changes to the project (uncommitted);
                                          for a data task, run the project's "apply" command on its results
   machinefriends discard ID              throw a task's branch away
+  machinefriends inbox [--json]          what needs you (questions, reviews, blocked and failing
+                                         work) and what auto-apply committed for you
+  machinefriends revert ID               undo a change auto-apply committed (a new commit)
   machinefriends status                  worker, machine, budget and queue at a glance
   machinefriends spend                   cloud spending
   machinefriends usage [--since 24h]     how well the Mac was used: free time worked, GPU,
@@ -331,36 +337,6 @@ func Submit(args []string) error {
 	return nil
 }
 
-// QueueHeader is the column header for TaskLine.
-func QueueHeader() string {
-	return fmt.Sprintf("%s%-16s %-11s %-13s %-9s %-12s %4s %7s  %s%s", ui.ColorDim, "ID", "STATUS", "MODEL", "PROJECT", "CREATED", "AGE", "COST", "TITLE / NOTE", ui.ColorReset)
-}
-
-// When is a date and time short enough for a listing: "Dec  7 19:39" this
-// year, "2025-12-07" before.
-func When(t time.Time) string {
-	if t.IsZero() {
-		return "-"
-	}
-	if t.Year() != time.Now().Year() {
-		return t.Format("2006-01-02")
-	}
-	return t.Format("Jan _2 15:04")
-}
-
-func age(t time.Time) string {
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return fmt.Sprintf("%ds", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Minutes()))
-	case d < 48*time.Hour:
-		return fmt.Sprintf("%dh", int(d.Hours()))
-	}
-	return fmt.Sprintf("%dd", int(d.Hours()/24))
-}
-
 func statusColor(s string) string {
 	switch s {
 	case queue.StatusRunning:
@@ -375,40 +351,8 @@ func statusColor(s string) string {
 	return ui.ColorDim
 }
 
-// TaskLine is one row of the queue listing.
-func TaskLine(t *queue.Task) string {
-	model := t.Model
-	if a := t.LastAttempt(); a != nil {
-		model = a.Model
-	}
-	if model == "" {
-		model = "-"
-	}
-	detail := t.Note
-	if !settled(t) && t.Kind != queue.KindCommand {
-		detail = t.CurrentStage() + " · " + detail
-	}
-	if t.Status == queue.StatusRunning && t.Progress.Action != "" {
-		detail = fmt.Sprintf("%s · turn %d · %s", t.CurrentStage(), t.Progress.Turn, t.Progress.Action)
-	}
-	if (t.Status == queue.StatusReview || t.Status == queue.StatusDone) && t.Result != "" {
-		detail = t.Result
-	}
-	if t.Verdict != "" {
-		detail = fmt.Sprintf("%s%s %.2f%s%s · %s", verdictColor(t.Verdict), t.Verdict, t.Confidence, ui.ColorReset, ui.ColorDim, detail)
-	}
-	cost := ""
-	if c := t.Cost(); c > 0 {
-		cost = llm.FormatUSD(c)
-	}
-	indent := ""
-	if t.Parent != "" {
-		indent = "↳ "
-	}
-	return fmt.Sprintf("%-16s %s%-11s%s %-13s %-9s %-12s %4s %7s  %s%s %s%s%s",
-		t.ID, statusColor(t.Status), t.Status, ui.ColorReset, ui.TruncRunes(model, 13), ui.TruncRunes(filepath.Base(t.Project), 9),
-		When(t.Created), age(t.Created), cost, indent, ui.TruncRunes(t.Title, 40), ui.ColorDim, ui.TruncRunes(detail, 70), ui.ColorReset)
-}
+// TaskLine is one task as a row of a listing.
+func TaskLine(t *queue.Task) string { return taskRow(t, taskNote(t), termWidth()) }
 
 // VisibleTasks returns unfinished tasks and ones finished in the last day.
 func VisibleTasks(all bool) []*queue.Task {
@@ -445,32 +389,9 @@ func Queue(args []string) error {
 			return fmt.Errorf("unknown flag %s (queue [--all] [--done] [--since 7d])", args[i])
 		}
 	}
-	tasks := filterTasks(VisibleTasks(all), done, since, time.Now())
-	if len(tasks) == 0 {
-		ui.Say("%s\n", "no tasks to show")
-		return nil
-	}
-	ui.Say("%s\n", QueueHeader())
-	for _, t := range tasks {
-		ui.Say("%s\n", TaskLine(t))
-	}
+	tasks := VisibleTasks(all || since > 0)
+	ui.Say("%s", QueueText(tasks, QueueView{All: all, Done: done, Since: since, Collapse: !all}, time.Now()))
 	return nil
-}
-
-// filterTasks keeps finished tasks only (done) and tasks updated within
-// since (0: any time).
-func filterTasks(tasks []*queue.Task, done bool, since time.Duration, now time.Time) []*queue.Task {
-	var out []*queue.Task
-	for _, t := range tasks {
-		if done && t.Status != queue.StatusDone && t.Status != queue.StatusReview {
-			continue
-		}
-		if since > 0 && now.Sub(t.Updated) > since {
-			continue
-		}
-		out = append(out, t)
-	}
-	return out
 }
 
 // parseSince reads 7d, 12h or 30m.
@@ -518,7 +439,7 @@ func describeTask(t *queue.Task) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s%s%s  %s%s%s\n", ui.ColorBold, t.Title, ui.ColorReset, statusColor(t.Status), t.Status, ui.ColorReset)
 	fmt.Fprintf(&b, "  id %s · %s · project %s · priority %d\n", t.ID, t.Kind, t.Project, t.Priority)
-	fmt.Fprintf(&b, "  created %s (%s ago) · last changed %s\n", When(t.Created), age(t.Created), When(t.Updated))
+	fmt.Fprintf(&b, "  created %s (%s ago) · last changed %s\n", Stamp(t.Created), age(t.Created), Stamp(t.Updated))
 	if t.Note != "" {
 		fmt.Fprintf(&b, "  note: %s\n", t.Note)
 	}
@@ -823,42 +744,73 @@ func Status(args []string) error {
 	return nil
 }
 
-// StatusText is the at-a-glance view of the worker, machine, budget and queue.
+// StatusText is the at-a-glance view of the worker, machine, budget, queue
+// and standing orders.
 func StatusText() string {
 	var b strings.Builder
 	cfg, _ := config.Load()
+	now := time.Now()
 	st, alive := worker.ReadWorkerState()
 	if alive {
-		fmt.Fprintf(&b, "worker: %srunning%s (pid %d, since %s), %d task(s) in progress\n", ui.ColorGreen, ui.ColorReset, st.PID, st.Started.Format("15:04"), len(st.Running))
+		running := ""
+		if n := len(st.Running); n > 0 {
+			running = " · " + plural(n, "task", "tasks") + " in progress"
+		}
+		fmt.Fprintf(&b, "%s%srunning%s since %s%s\n", label("Worker"), ui.ColorGreen, ui.ColorReset, Stamp(st.Started), running)
 	} else {
-		fmt.Fprintf(&b, "worker: %snot running%s — start it with `machinefriends worker install`\n", ui.ColorYellow, ui.ColorReset)
+		fmt.Fprintf(&b, "%s%snot running%s · start it with machinefriends worker install\n", label("Worker"), ui.ColorYellow, ui.ColorReset)
 	}
 	m := worker.SampleMachine(cfg.Busy)
 	color := ui.ColorGreen
 	if m.Busy {
 		color = ui.ColorYellow
 	}
-	fmt.Fprintf(&b, "machine: %s%s%s\n", color, m, ui.ColorReset)
-	fmt.Fprintf(&b, "cloud budget: %s of %s spent today\n", llm.FormatUSD(llm.SpentToday()), llm.FormatUSD(cfg.Bedrock.DailyBudgetUSD))
-	counts := map[string]int{}
+	fmt.Fprintf(&b, "%s%s%s%s\n", label("Machine"), color, m, ui.ColorReset)
+	fmt.Fprintf(&b, "%s%s of %s spent today\n", label("Cloud"), money(llm.SpentToday()), money(cfg.Bedrock.DailyBudgetUSD))
 	tasks, _ := queue.List()
+	b.WriteString(label("Queue") + queueCounts(tasks, now) + "\n")
+	b.WriteString(label("Inbox") + inboxLine(tasks) + "\n")
+	b.WriteString(label("Usage") + worker.UsageLine(usageSince(now.Add(-24*time.Hour), now)) + "\n")
+	if s := standingText(cfg, tasks, now, termWidth()); s != "" {
+		b.WriteString("\n" + s)
+	}
+	return b.String()
+}
+
+// queueCounts is the queue in one line: "▶ 1 running  ○ 3 queued  ✗ 12
+// failed today". Finished tasks count for the last 24 hours only.
+func queueCounts(tasks []*queue.Task, now time.Time) string {
+	counts := map[string]int{}
 	for _, t := range tasks {
+		if t.Finished() && now.Sub(t.Updated) > 24*time.Hour {
+			continue
+		}
 		counts[t.Status]++
 	}
 	var parts []string
-	for _, s := range []string{queue.StatusRunning, queue.StatusQueued, queue.StatusNeedsInput, queue.StatusReview, queue.StatusSplit, queue.StatusBlocked, queue.StatusFailed} {
-		if counts[s] > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s", counts[s], s))
+	for _, s := range []string{queue.StatusRunning, queue.StatusQueued, queue.StatusNeedsInput, queue.StatusReview, queue.StatusBlocked, queue.StatusSplit, queue.StatusDone, queue.StatusFailed} {
+		if counts[s] == 0 {
+			continue
 		}
+		var what string
+		switch n := counts[s]; s {
+		case queue.StatusNeedsInput:
+			what = plural(n, "question", "questions")
+		case queue.StatusReview:
+			what = num(n) + " to review"
+		case queue.StatusSplit:
+			what = num(n) + " in parts"
+		case queue.StatusDone, queue.StatusFailed:
+			what = num(n) + " " + s + " in 24 h"
+		default:
+			what = num(n) + " " + s
+		}
+		parts = append(parts, Glyph(s)+" "+what)
 	}
 	if len(parts) == 0 {
-		parts = []string{"empty"}
+		return "empty"
 	}
-	fmt.Fprintf(&b, "queue: %s\n", strings.Join(parts, ", "))
-	b.WriteString(standingText(cfg, tasks, time.Now()))
-	now := time.Now()
-	b.WriteString(worker.UsageLine(usageSince(now.Add(-24*time.Hour), now)) + "\n")
-	return b.String()
+	return strings.Join(parts, "  ")
 }
 
 func usageSince(from, to time.Time) worker.Usage {
@@ -891,28 +843,37 @@ func UsageCmd(args []string) error {
 	return nil
 }
 
-// standingText shows each standing order's goal and progress, how its last
-// run went, and who had the Mac's time over the last day.
-func standingText(cfg config.Config, tasks []*queue.Task, now time.Time) string {
-	var b strings.Builder
+// standingText is a table of the standing orders: how the last run went,
+// how often they run, what is left of their goal, the machine time they
+// had in the last 24 hours and what the last run said; then the machine
+// time of other work.
+func standingText(cfg config.Config, tasks []*queue.Task, now time.Time, width int) string {
 	used := worker.MachineTime(cfg, tasks, now.Add(-24*time.Hour), now)
 	var total time.Duration
 	for _, d := range used {
 		total += d
 	}
-	for _, o := range cfg.Orders() {
-		state := "off"
-		if o.Enabled {
-			state = fmt.Sprintf("every %.0f min", o.IntervalMinutes)
-			if o.At != "" {
-				state = "daily at " + o.At
-			}
+	share := func(d time.Duration) string {
+		if total == 0 {
+			return ""
 		}
-		fmt.Fprintf(&b, "standing order %s: %s (%s)\n", o.Name, state, o.Project)
-		if o.Problem != "" {
-			fmt.Fprintf(&b, "  can't run: %s\n", o.Problem)
-		}
+		return fmt.Sprintf("%s %d%%", dur(d), int(100*d/total))
+	}
+	orders := cfg.Orders()
+	nameW, everyW := 4, 5
+	for _, o := range orders {
+		nameW = max(nameW, min(len([]rune(o.Name)), 22))
+		everyW = max(everyW, len(orderEvery(o)))
+	}
+	var b strings.Builder
+	if len(orders) > 0 {
+		b.WriteString(heading("Standing orders", len(orders), ""))
+		fmt.Fprintf(&b, "%s    %-*s  %-*s  %-6s  %-24s  %-9s  %s%s\n", ui.ColorDim, nameW, "", everyW, "every", "last", "left", "24 h", "last run said", ui.ColorReset)
+	}
+	for _, o := range orders {
 		group := "standing:" + o.Name
+		mine := used[group]
+		delete(used, group) // what's left is other work
 		var last, backlog *queue.Task
 		for _, t := range tasks {
 			if t.Group != group || !t.Finished() {
@@ -925,49 +886,73 @@ func standingText(cfg config.Config, tasks []*queue.Task, now time.Time) string 
 				backlog = t
 			}
 		}
+		left := ""
 		if backlog != nil {
 			bl := backlog.Backlog
-			goal := o.Goal
-			if goal == "" {
-				goal = "backlog"
-			}
-			line := fmt.Sprintf("%s: %d %s left", goal, bl.Remaining, bl.Unit)
+			left = fmt.Sprintf("%s %s", num(bl.Remaining), bl.Unit)
 			if bl.Remaining == 0 {
-				line = goal + ": reached"
+				left = "goal reached"
+			} else if bl.Done > 0 {
+				left += fmt.Sprintf(" · %d%%", 100*bl.Done/(bl.Done+bl.Remaining))
 			}
-			if bl.Done > 0 && bl.Done+bl.Remaining > 0 {
-				line += fmt.Sprintf(" (%d%% done)", 100*bl.Done/(bl.Done+bl.Remaining))
-			}
-			fmt.Fprintf(&b, "  %s\n", line)
-		} else if o.Goal != "" {
-			fmt.Fprintf(&b, "  %s: no progress reported yet\n", o.Goal)
 		}
+		glyph, when, said := " ", "-", ""
 		if last != nil {
-			what := last.Result
-			if what == "" {
-				what = last.Note
+			glyph, when = Glyph(last.Status), When(last.Updated)
+			said = last.Result
+			if said == "" {
+				said = last.Note
 			}
-			fmt.Fprintf(&b, "  last run %s: %s %s\n", last.Updated.Format("Jan 2 15:04"), last.Status, ui.TruncRunes(what, 90))
 		}
+		if o.Problem != "" {
+			glyph, said = Glyph(queue.StatusBlocked), ui.ColorRed+"can't run: "+o.Problem+ui.ColorReset
+		}
+		line := fmt.Sprintf("  %s %-*s  %-*s  %-6s  %-24s  %-9s  ", glyph, nameW, ui.TruncRunes(o.Name, nameW), everyW, orderEvery(o), when,
+			ui.TruncRunes(left, 24), share(mine))
+		room := width - len([]rune(ui.StripANSI(line)))
+		if said = strings.Join(strings.Fields(said), " "); said != "" && room > 10 {
+			line += ui.ColorDim + truncANSI(said, room) + ui.ColorReset
+		}
+		b.WriteString(strings.TrimRight(line, " ") + "\n")
 	}
-	if total > 0 {
-		type share struct {
+	if total > 0 && len(used) > 0 {
+		type other struct {
 			src string
 			d   time.Duration
 		}
-		var list []share
-		for s, d := range used {
-			list = append(list, share{s, d})
+		var list []other
+		for src, d := range used {
+			if d > 0 {
+				list = append(list, other{src, d})
+			}
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i].d > list[j].d })
-		var parts []string
-		for _, x := range list {
-			name := strings.TrimPrefix(strings.TrimPrefix(x.src, "standing:"), "project:")
-			parts = append(parts, fmt.Sprintf("%s %s (%d%%)", filepath.Base(name), x.d.Round(time.Minute), int(100*x.d/total)))
+		if len(list) > 0 {
+			if b.Len() > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(heading("Other work", len(list), "machine time, last 24 h"))
+			for _, x := range list {
+				name := filepath.Base(strings.TrimPrefix(strings.TrimPrefix(x.src, "standing:"), "project:"))
+				fmt.Fprintf(&b, "    %-*s  %s\n", max(nameW, 22), ui.TruncRunes(name, max(nameW, 22)), share(x.d))
+			}
 		}
-		fmt.Fprintf(&b, "machine time, last 24 h: %s\n", strings.Join(parts, ", "))
 	}
 	return b.String()
+}
+
+// orderEvery is how often a standing order runs: "10 min", "2 h", "daily
+// at 05:00" or "off".
+func orderEvery(o config.StandingOrder) string {
+	switch {
+	case !o.Enabled:
+		return "off"
+	case o.At != "":
+		return "daily at " + o.At
+	case o.IntervalMinutes >= 120 && int(o.IntervalMinutes)%60 == 0:
+		return fmt.Sprintf("%d h", int(o.IntervalMinutes)/60)
+	}
+	return strconv.FormatFloat(o.IntervalMinutes, 'f', -1, 64) + " min"
 }
 
 func Spend(args []string) error {

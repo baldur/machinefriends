@@ -1,0 +1,207 @@
+package worker
+
+import (
+	"fmt"
+	"os/exec"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/baldur/machinefriends/internal/queue"
+)
+
+// The inbox is what needs the person: questions, changes to review, blocked
+// tasks, recurring work that keeps failing; and, for reference, what
+// auto-apply did lately. `machinefriends inbox` shows it and the worker
+// sends a notification when something new lands in it.
+
+// Inbox kinds, in the order they are shown.
+const (
+	InboxQuestion = "question"
+	InboxReview   = "review"
+	InboxBlocked  = "blocked"
+	InboxFailing  = "failing"
+	InboxApplied  = "applied" // done for you; not waiting
+)
+
+// InboxItem is one line of the inbox.
+type InboxItem struct {
+	Kind   string      `json:"kind"`
+	Task   *queue.Task `json:"-"`
+	ID     string      `json:"id"`
+	Title  string      `json:"title"`
+	Detail string      `json:"detail"`         // the question, the reason, the error
+	Action string      `json:"action"`         // the command that deals with it
+	Count  int         `json:"count,omitzero"` // failing: failures in a row
+	Since  time.Time   `json:"since"`
+	Key    string      `json:"-"` // stays the same while the item does, for notifications
+}
+
+// Waiting reports whether the item needs the person (applied ones don't).
+func (i InboxItem) Waiting() bool { return i.Kind != InboxApplied }
+
+const (
+	inboxFailedFor  = 72 * time.Hour     // one-off failures shown this long
+	inboxAppliedFor = 7 * 24 * time.Hour // auto-applied changes shown this long
+)
+
+// Inbox works out the inbox from the tasks.
+func Inbox(tasks []*queue.Task, now time.Time) []InboxItem {
+	var items []InboxItem
+	add := func(kind string, t *queue.Task, detail, action string) {
+		items = append(items, InboxItem{Kind: kind, Task: t, ID: t.ID, Title: t.Title, Detail: detail,
+			Action: action, Since: t.Updated, Key: kind + ":" + t.ID})
+	}
+	bySource := map[string][]*queue.Task{}
+	for _, t := range tasks {
+		if t.Kind == queue.KindLease { // another program's own business
+			continue
+		}
+		switch {
+		case t.Status == queue.StatusNeedsInput:
+			add(InboxQuestion, t, t.Note, fmt.Sprintf("machinefriends answer %s \"...\"", t.ID))
+		case t.Status == queue.StatusReview && t.Parent == "":
+			detail := fmt.Sprintf("%s %.2f", t.Verdict, t.Confidence)
+			if t.Note != "" {
+				detail += " · " + t.Note
+			}
+			action := fmt.Sprintf("machinefriends apply %s   (or discard %s)", t.ID, t.ID)
+			add(InboxReview, t, detail, action)
+		case t.Status == queue.StatusBlocked && !strings.HasPrefix(t.Note, "the task it builds on"):
+			add(InboxBlocked, t, t.Note, fmt.Sprintf("machinefriends retry %s   (or cancel %s)", t.ID, t.ID))
+		case t.AppliedCommit != "" && t.Reverted == "" && now.Sub(t.Applied) < inboxAppliedFor:
+			items = append(items, InboxItem{Kind: InboxApplied, Task: t, ID: t.ID, Title: t.Title,
+				Detail: "commit " + short(t.AppliedCommit) + " in " + t.Project,
+				Action: "machinefriends revert " + t.ID, Since: t.Applied, Key: InboxApplied + ":" + t.ID})
+		}
+		if t.Source == "" {
+			if t.Status == queue.StatusFailed && t.Parent == "" && now.Sub(t.Updated) < inboxFailedFor {
+				add(InboxFailing, t, t.Note, fmt.Sprintf("machinefriends show %s   (then retry or cancel)", t.ID))
+			}
+			continue
+		}
+		switch t.Status {
+		case queue.StatusDone, queue.StatusFailed:
+			bySource[t.Source] = append(bySource[t.Source], t)
+		}
+	}
+	// Recurring work (standing orders, chores, other programs) is failing
+	// when its latest finished task failed; one line per source.
+	for source, ts := range bySource {
+		sort.Slice(ts, func(a, b int) bool { return ts[a].Updated.After(ts[b].Updated) })
+		n := 0
+		for n < len(ts) && ts[n].Status == queue.StatusFailed {
+			n++
+		}
+		if n == 0 {
+			continue
+		}
+		last := ts[0]
+		items = append(items, InboxItem{Kind: InboxFailing, Task: last, ID: last.ID, Title: source,
+			Detail: fmt.Sprintf("failed %s in a row since %s: %s", times(n), ts[n-1].Updated.Format("Jan 2 15:04"), last.Note),
+			Action: fmt.Sprintf("machinefriends show %s --log", last.ID), Count: n, Since: ts[n-1].Updated,
+			Key: InboxFailing + ":" + source})
+	}
+	order := map[string]int{InboxQuestion: 0, InboxReview: 1, InboxBlocked: 2, InboxFailing: 3, InboxApplied: 4}
+	sort.SliceStable(items, func(a, b int) bool {
+		if order[items[a].Kind] != order[items[b].Kind] {
+			return order[items[a].Kind] < order[items[b].Kind]
+		}
+		return items[a].Since.Before(items[b].Since)
+	})
+	return items
+}
+
+func times(n int) string {
+	if n == 1 {
+		return "once"
+	}
+	return fmt.Sprintf("%d times", n)
+}
+
+// inboxWatch remembers what the person has been told about, so each new
+// item is announced once.
+type inboxWatch struct {
+	told map[string]bool
+}
+
+// notify shows a macOS notification. A variable so tests can catch it.
+var notify = func(title, message string) error {
+	return exec.Command("osascript", "-e", "on run argv",
+		"-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+		"-e", "end run", title, message).Run()
+}
+
+// newItems returns the items not announced yet and remembers them. The
+// first call after the worker starts only takes note: what was there
+// before was announced by an earlier worker.
+func (iw *inboxWatch) newItems(items []InboxItem) []InboxItem {
+	first := iw.told == nil
+	seen := map[string]bool{}
+	var fresh []InboxItem
+	for _, it := range items {
+		seen[it.Key] = true
+		if !first && !iw.told[it.Key] {
+			fresh = append(fresh, it)
+		}
+	}
+	iw.told = seen // items that left the inbox may be announced again if they return
+	return fresh
+}
+
+// NotificationText is the one notification for a set of new inbox items.
+func NotificationText(fresh []InboxItem) string {
+	var waiting, applied []string
+	for _, it := range fresh {
+		what := it.Title
+		if len([]rune(what)) > 50 {
+			what = string([]rune(what)[:49]) + "…"
+		}
+		switch it.Kind {
+		case InboxQuestion:
+			waiting = append(waiting, "question: "+what)
+		case InboxReview:
+			waiting = append(waiting, "to review: "+what)
+		case InboxBlocked:
+			waiting = append(waiting, "blocked: "+what)
+		case InboxFailing:
+			waiting = append(waiting, "failing: "+what)
+		case InboxApplied:
+			applied = append(applied, what)
+		}
+	}
+	var parts []string
+	if len(waiting) == 1 {
+		parts = append(parts, waiting[0])
+	} else if len(waiting) > 1 {
+		parts = append(parts, fmt.Sprintf("%d things need you: %s", len(waiting), strings.Join(waiting, "; ")))
+	}
+	if len(applied) > 0 {
+		parts = append(parts, "applied: "+strings.Join(applied, "; "))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, ". ") + ". See machinefriends inbox."
+}
+
+// tellInbox announces new inbox items with one notification. It uses the
+// tasks the last round of scheduling read (listing them again every poll
+// costs more than a notification arriving one poll later).
+func (w *Worker) tellInbox(off bool) {
+	if w.inbox == nil {
+		w.inbox = &inboxWatch{}
+	}
+	if w.tasks == nil {
+		return
+	}
+	fresh := w.inbox.newItems(Inbox(w.tasks, time.Now()))
+	if off || len(fresh) == 0 {
+		return
+	}
+	if text := NotificationText(fresh); text != "" {
+		if err := notify("MachineFriends", text); err != nil {
+			w.logf("notification: %v", err)
+		}
+	}
+}

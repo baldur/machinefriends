@@ -23,15 +23,22 @@ machinefriends worker install         # the worker runs in the background from n
 
 cd ~/code/my-app
 machinefriends submit "Add a --dry-run flag to the sync command, with a test"
-machinefriends queue                  # or ctrl-w inside machinefriends
+machinefriends queue                  # by what to do: needs you, running, queued, finished
 machinefriends show <id>              # attempts, result, diff summary
 machinefriends apply <id>             # put the change in your working tree, uncommitted
+machinefriends inbox                  # everything that's waiting for you
 ```
 
 Inside the REPL the same commands exist as `/submit`, `/queue`, `/task`,
 `/cancel`, `/retry`, `/answer`, `/apply`, `/discard`, `/status`, `/spend`, and
-**ctrl-w** opens the worklist panel. The status bar always shows a summary
+**ctrl-w** opens the worklist panel (the same view as `machinefriends queue`). The status bar always shows a summary
 (`queue: 1 running · 2 queued`).
+
+`status`, `queue` and `inbox` share one look: a symbol per state (▶ running,
+○ queued, ? question, ◆ to review, ■ blocked, ✓ done, ✗ failed, – cancelled),
+times as `13:14` for today and `Dec 12` before (`show` has the full time),
+and the same columns for every task: ID, when, project, title and what it
+says.
 
 ## What a task goes through
 
@@ -84,8 +91,67 @@ contract, an evaluator from another family, the checks passing, fewer
 revisions and no warnings all raise it.
 
 Code changes then wait in `review`: `apply` copies them into your working tree
-(uncommitted); `discard` deletes the branch. Nothing is merged or pushed for
-you.
+(uncommitted); `discard` deletes the branch. Nothing is pushed for you, and
+nothing is committed unless the project turns on auto-apply (below).
+
+### Auto-apply: changes that don't need you
+
+A commit is a two-way door: `git revert` undoes it. A project can let the
+worker commit its accepted changes by itself, with `"auto_apply"` in its
+`.machinefriends.json`:
+
+```json
+{ "test": "pnpm test", "auto_apply": { "min_confidence": 0.8, "branch": "main" } }
+```
+
+A code task is then committed to the project's checked-out branch, without
+waiting for you, when all of these hold:
+
+- the verdict is `accepted` and the confidence is at least `min_confidence`
+  (default 0.8);
+- the project's checks ran and passed (so the project needs a `test` command);
+- the change doesn't touch a `.machinefriends.json` (a model must not widen
+  its own permissions);
+- the checkout is on a branch (`branch`, if given), has no uncommitted
+  changes to tracked files, no merge or rebase in progress, and already
+  contains the commit the task started from; and the change applies
+  cleanly.
+
+If one of the first three fails, the task stays in `review` with the reason
+in its note ("waiting for you: confidence 0.72 is below the project's
+0.80"). If the checkout is in the way (your uncommitted work, another
+branch), it says "auto-apply waits" and tries again every minute. Your
+uncommitted work is never touched.
+
+The commit says which task made it and how to undo it. Commit hooks don't
+run (the task's checks already did). Nothing is ever pushed.
+`machinefriends revert ID` undoes the change with a new commit, and counts
+as a vote against the result in `calibration`. Auto-applied changes are
+listed in `machinefriends inbox` for a week.
+
+### The inbox: what needs you
+
+```sh
+machinefriends inbox          # or --json
+```
+
+One list of everything waiting for you, each with the command that deals
+with it:
+
+- **Questions**: tasks in `needs-input` (`answer ID "..."`);
+- **To review**: changes in `review`, with why they weren't auto-applied
+  (`apply` or `discard`);
+- **Blocked**: tasks no model can do as things stand (`retry` or `cancel`);
+- **Failing**: recurring work (a standing order, a chore, another program's
+  source) whose latest run failed, one line each with the number of failures
+  in a row; and one-off tasks that failed in the last three days;
+- **Applied for you**: what auto-apply committed in the last week
+  (`revert`).
+
+`machinefriends status` shows how many things wait. When something new
+lands in the inbox, the worker shows one macOS notification (from Script
+Editor, the first time macOS may ask to allow it); `"worker":
+{"no_notifications": true}` in `config.json` turns that off.
 
 ### Getting the result back (for people, scripts and agents)
 
@@ -295,6 +361,7 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   "setup_minutes": 10,
   "setup_writable": ["~/Library/pnpm"],
   "check_minutes": 5,
+  "auto_apply": {"min_confidence": 0.8, "branch": "main"},
   "apply": ["python3", "chore.py", "apply"]
 }
 ```
@@ -318,6 +385,9 @@ packages every project on the Mac installs. Name the folder itself; `~` or
 `check_minutes` limits the `test` check run before `<done>` counts (default
 2); raise it for a test suite that takes longer. Commands the model runs
 itself keep a 2-minute limit.
+
+`auto_apply` lets the worker commit accepted code changes by itself; see
+[Auto-apply](#auto-apply-changes-that-dont-need-you).
 
 `apply` is the command `machinefriends apply ID` runs for the project's data
 tasks, with the results in `$MF_RESULTS` (see [chores.md](chores.md)).

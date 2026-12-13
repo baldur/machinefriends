@@ -134,6 +134,9 @@ type Config struct {
 		// The chip's memory bandwidth in GB/s, to compare `usage` with; known
 		// Apple chips are filled in, newer ones may need it.
 		MemoryBandwidthGBs float64 `json:"memory_bandwidth_gbs,omitempty"`
+		// NoNotifications turns off the macOS notification the worker shows
+		// when something new needs you (see `machinefriends inbox`).
+		NoNotifications bool `json:"no_notifications,omitempty"`
 	} `json:"worker"`
 	// Roles: sampling options per pipeline stage (understand, confirm,
 	// execute, evaluate), optionally per task kind as "execute:chat".

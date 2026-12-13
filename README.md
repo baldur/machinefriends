@@ -69,6 +69,7 @@ machinefriends submit --input ~/Pictures/to-sort \
   --schema 'scene=people|places|documents|other' "Label each photo"
 machinefriends queue                                           # what's waiting, running and done
 machinefriends apply <id>                                      # take a finished change (uncommitted)
+machinefriends inbox                                           # what's waiting for you: questions, reviews, failures
 
 machinefriends chore add ~/code/my-chores/folder-labels        # recurring work (see docs/chores.md)
 machinefriends usage --since 7d                                # how busy it kept the Mac
