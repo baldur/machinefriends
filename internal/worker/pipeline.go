@@ -183,6 +183,7 @@ func understandPrompt(t *queue.Task, spec config.ModelSpec, cfg config.Config) s
 		b.WriteString("\nAn earlier contract for this task was turned down by a reviewer: " + t.Objection + "\nTake that into account.\n")
 	}
 	b.WriteString("\nTASK:\n" + t.Prompt + "\n\n")
+	b.WriteString(assumeText(t))
 	b.WriteString(`Reply with JSON only:
 {"decision": "accept" | "split" | "escalate" | "clarify",
  "confidence": 0.0 to 1.0,
@@ -276,6 +277,25 @@ func runUnderstand(ctx context.Context, t *queue.Task, spec config.ModelSpec, cf
 	}}
 }
 
+// assumeText tells a model that a question it raised won't be answered
+// now: it goes ahead on the most cautious reading, and says so.
+func assumeText(t *queue.Task) string {
+	if len(t.Assumptions) == 0 {
+		return ""
+	}
+	return "Nobody can answer questions about this task now. Already asked, and not to be asked again:\n- " +
+		strings.Join(t.Assumptions, "\n- ") +
+		"\nDo not choose clarify. Choose the most cautious reasonable reading: never anything destructive or hard to undo; " +
+		"where unsure, the choice that keeps things or says you can't tell (e.g. \"maybe\", \"keep\"). " +
+		"Start the contract's goal with \"Assumed: ...\" saying what you assumed.\n\n"
+}
+
+// assume records a question the task goes ahead without asking.
+func assume(t *queue.Task, question string) {
+	t.Assumptions = append(t.Assumptions, question)
+	t.Status, t.Note = queue.StatusQueued, "went ahead without asking: "+question
+}
+
 // --- confirm ---
 
 type confirmation struct {
@@ -331,6 +351,12 @@ func runConfirm(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg c
 			q := c.Question
 			if q == "" {
 				q = "The models disagree about what this task is: " + objection + ". What exactly should the result be?"
+			}
+			if t.MayAssume() && len(t.Assumptions) < 2 {
+				// Go ahead with the contract as written; the objection is on record.
+				assume(t, q)
+				t.Stage, t.Objection = queue.StageExecute, ""
+				return
 			}
 			t.Status, t.Note = queue.StatusNeedsInput, q
 			return
@@ -574,6 +600,11 @@ func runEvaluate(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg 
 func finalize(t *queue.Task, verdict string, flags []string, changes bool, cfg config.Config) {
 	t.Verdict = verdict
 	t.Confidence, t.Evidence = confidence(t, flags, cfg)
+	for _, q := range t.Assumptions {
+		// Nobody answered: the result rests on a guess, however cautious.
+		t.Evidence = append(t.Evidence, "went ahead without asking, on the most cautious reading: "+q)
+		t.Confidence = clampConfidence(t.Confidence - 0.1)
+	}
 	t.Stage, t.Feedback = "", ""
 	switch {
 	case verdict == queue.VerdictRejected:

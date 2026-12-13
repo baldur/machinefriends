@@ -104,6 +104,19 @@ A tick writes `$MF_REPORT` (JSON) so the queue shows what it did:
   ended; without `next` the chore waits for its interval. Two ticks in a
   row asking for the same `next` with the same progress count as stuck, and
   the chore waits for its interval: report progress when you chain.
+- `progress`: `false` when the tick made no progress (stuck, or nothing to
+  do). Such ticks, failed ticks, and ticks that report the same work left as
+  the one before make the chore wait twice as long each time, up to 6
+  hours, until a tick goes well.
+
+A chore must handle a batch that ends `cancelled` or `rejected`: put its
+items back and move on. A batch that waits for an answer, or is blocked,
+for longer than `worker.unblock_hours` (6) is cancelled for it, so it never
+waits on one batch for ever. Batches rarely ask, though: a data task goes
+ahead on the most cautious reading instead (see "Not waiting for you" in
+[worklist.md](worklist.md)). In a `rejected` or `uncertain` batch, items
+whose `_check` is `ok` in `results.jsonl` were judged correct and can still
+be used.
 
 Ticks get `MF_SOURCE` and `MF_PRIORITY`, and tasks they submit inherit both,
 so a chore's model work has the chore's priority and counts toward its fair

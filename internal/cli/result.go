@@ -63,11 +63,12 @@ type Envelope struct {
 	Log             string          `json:"log"`
 	ExitCode        int             `json:"exit_code"`
 	Lease           *queue.Lease    `json:"lease,omitempty"`
+	Assumptions     []string        `json:"assumptions,omitempty"` // questions it went ahead without asking (1.1)
 }
 
 func envelope(t *queue.Task) Envelope {
 	e := Envelope{ContractVersion: config.ContractVersion, Lease: t.Lease, ID: t.ID, Title: t.Title, Kind: t.Kind, Project: t.Project, State: t.Status, Note: t.Note,
-		Verdict: t.Verdict, Confidence: t.Confidence, Evidence: t.Evidence, Result: t.Result,
+		Verdict: t.Verdict, Confidence: t.Confidence, Evidence: t.Evidence, Result: t.Result, Assumptions: t.Assumptions,
 		Artifacts: t.Artifacts, Decision: t.Decision, Inputs: t.Inputs, Branch: t.Branch, Base: t.Base, Contract: t.Contract, Reviews: t.Reviews, Attempts: t.Attempts,
 		Parts: t.Children, CostUSD: t.Cost(), Log: queue.TaskLog(t.ID), ExitCode: exitCode(t)}
 	if !t.Finished() && t.Status != queue.StatusNeedsInput {

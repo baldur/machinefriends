@@ -620,17 +620,28 @@ func Answer(args []string) error {
 		return err
 	}
 	answer := strings.Join(args[1:], " ")
+	after := false // answering a question it went ahead without
 	_, err = queue.Update(t.ID, func(t *queue.Task) error {
-		if t.Status != queue.StatusNeedsInput {
+		question := t.Note
+		switch {
+		case t.Status == queue.StatusNeedsInput:
+		case len(t.Assumptions) > 0 && t.Finished():
+			question, after = t.Assumptions[len(t.Assumptions)-1], true
+			t.Assumptions = nil
+			t.Verdict, t.Confidence, t.Evidence, t.Result = "", 0, nil, ""
+		default:
 			return fmt.Errorf("task %s has no open question (it is %s)", t.ID, t.Status)
 		}
-		t.Prompt += "\n\nQuestion: " + t.Note + "\nAnswer: " + answer
+		t.Prompt += "\n\nQuestion: " + question + "\nAnswer: " + answer
 		t.Status, t.Note, t.Assessed = queue.StatusQueued, "answered", false
 		// Understand the task again with the answer.
 		t.Stage, t.Contract, t.Objection = "", nil, ""
 		delete(t.Rounds, queue.StageConfirm)
 		return nil
 	})
+	if err == nil && after && t.Kind == queue.KindData {
+		worker.ClearResults(t.ID) // done again from the start, with the answer
+	}
 	if err == nil {
 		ui.Say("queued %s again with your answer\n", t.ID)
 	}
@@ -873,7 +884,7 @@ func standingText(cfg config.Config, tasks []*queue.Task, now time.Time, width i
 	nameW, everyW := 4, 5
 	for _, o := range orders {
 		nameW = max(nameW, min(len([]rune(o.Name)), 22))
-		everyW = max(everyW, len(orderEvery(o)))
+		everyW = max(everyW, len(orderEvery(o))+9) // room for "→ 2h40m" when backing off
 	}
 	var b strings.Builder
 	if len(orders) > 0 {
@@ -885,10 +896,12 @@ func standingText(cfg config.Config, tasks []*queue.Task, now time.Time, width i
 		mine := used[group]
 		delete(used, group) // what's left is other work
 		var last, backlog *queue.Task
+		var runs []*queue.Task
 		for _, t := range tasks {
 			if t.Group != group || !t.Finished() {
 				continue
 			}
+			runs = append(runs, t)
 			if last == nil || t.Updated.After(last.Updated) {
 				last = t
 			}
@@ -917,7 +930,12 @@ func standingText(cfg config.Config, tasks []*queue.Task, now time.Time, width i
 		if o.Problem != "" {
 			glyph, said = Glyph(queue.StatusBlocked), ui.ColorRed+"can't run: "+o.Problem+ui.ColorReset
 		}
-		line := fmt.Sprintf("  %s %-*s  %-*s  %-6s  %-24s  %-9s  ", glyph, nameW, ui.TruncRunes(o.Name, nameW), everyW, orderEvery(o), when,
+		every := orderEvery(o)
+		if f, why := worker.Backoff(runs); f > 1 && o.Enabled && o.At == "" {
+			every += " → " + dur(time.Duration(worker.BackedOff(o.IntervalMinutes, runs)*float64(time.Minute)))
+			said = why + "; waiting longer · " + said
+		}
+		line := fmt.Sprintf("  %s %-*s  %-*s  %-6s  %-24s  %-9s  ", glyph, nameW, ui.TruncRunes(o.Name, nameW), everyW, every, when,
 			ui.TruncRunes(left, 24), share(mine))
 		room := width - len([]rune(ui.StripANSI(line)))
 		if said = strings.Join(strings.Fields(said), " "); said != "" && room > 10 {

@@ -220,6 +220,10 @@ func applyOutcome(t *queue.Task, outcome, summary string, spec config.ModelSpec,
 	case "split":
 		t.Status, t.Note = queue.StatusSplit, summary
 	case "clarify":
+		if t.MayAssume() && len(t.Assumptions) < 2 {
+			assume(t, summary) // understood again, on the most cautious reading
+			return
+		}
 		t.Status, t.Note = queue.StatusNeedsInput, summary
 	case "paused":
 		t.Status, t.Note = queue.StatusQueued, "paused: "+summary
@@ -351,6 +355,7 @@ func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) stageResult 
 			t.Backlog = &queue.Backlog{Remaining: max(0, *r.Remaining), Done: r.Done, Unit: r.Unit}
 		}
 		t.Next = r.Next
+		t.NoProgress = r.Progress != nil && !*r.Progress
 		if r.Verdict == queue.VerdictRejected {
 			t.Status, t.Note = queue.StatusFailed, r.Summary
 		}
@@ -371,6 +376,9 @@ type commandReport struct {
 	// "now" or a task ID: queue the standing order's next run straight
 	// away (after that task has finished) instead of after its interval.
 	Next string `json:"next"`
+	// false: this run made no progress (stuck, or nothing to do), so the
+	// standing order waits longer before the next one.
+	Progress *bool `json:"progress"`
 }
 
 func readReport(path string) (commandReport, bool) {

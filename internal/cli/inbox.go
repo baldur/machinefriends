@@ -47,6 +47,7 @@ var inboxHeadings = map[string]string{
 	worker.InboxReview:   "To review",
 	worker.InboxBlocked:  "Blocked",
 	worker.InboxFailing:  "Failing",
+	worker.InboxDecided:  "Decided without you",
 	worker.InboxApplied:  "Applied for you",
 }
 
@@ -55,6 +56,7 @@ var inboxGlyphs = map[string]string{
 	worker.InboxReview:   queue.StatusReview,
 	worker.InboxBlocked:  queue.StatusBlocked,
 	worker.InboxFailing:  queue.StatusFailed,
+	worker.InboxDecided:  queue.StatusDone,
 	worker.InboxApplied:  queue.StatusDone,
 }
 
@@ -82,7 +84,7 @@ func inboxText(items []worker.InboxItem, width int) string {
 		if it.Kind != kind {
 			kind = it.Kind
 			note := ""
-			if kind == worker.InboxApplied {
+			if kind == worker.InboxApplied || kind == worker.InboxDecided {
 				note = "last 7 days"
 			}
 			if b.Len() > 0 {
@@ -98,7 +100,11 @@ func inboxText(items []worker.InboxItem, width int) string {
 			}
 		}
 		title = strings.TrimPrefix(title, "standing:")
-		b.WriteString(row(Glyph(inboxGlyphs[it.Kind]), it.ID, When(it.Since), project, title, "", width) + "\n")
+		glyph := Glyph(inboxGlyphs[it.Kind])
+		if it.Kind == worker.InboxDecided && it.Task != nil {
+			glyph = Glyph(it.Task.Status) // went ahead (✓, ✗) or cancelled (–)
+		}
+		b.WriteString(row(glyph, it.ID, When(it.Since), project, title, "", width) + "\n")
 		for _, l := range wrap(it.Detail, width-6, 3) {
 			b.WriteString("      " + l + "\n")
 		}

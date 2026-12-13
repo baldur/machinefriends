@@ -47,8 +47,8 @@ const (
 	// the contract with client programs (docs/clients.md): the capabilities
 	// JSON, submit/show/lease output and exit codes. A client may rely on
 	// fields of the same major contract version.
-	Version         = "0.14.1"
-	ContractVersion = "1.0.0"
+	Version         = "0.15.0"
+	ContractVersion = "1.1.0"
 	SessionPath     = ".mf/session.json"
 )
 

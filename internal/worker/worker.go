@@ -299,6 +299,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 	}
 
 	w.autoApply(tasks)
+	w.unblock(cfg, tasks, time.Now())
 
 	// Candidates: queued tasks whose dependency has finished.
 	var waiting []*queue.Task
@@ -723,6 +724,7 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 		group := "standing:" + o.Name
 		var last, lastCreated time.Time
 		var latest, before *queue.Task
+		var runs []*queue.Task
 		pending := false
 		for _, t := range tasks {
 			if t.Group != group {
@@ -732,6 +734,7 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 				pending = true
 				break
 			}
+			runs = append(runs, t)
 			if t.Updated.After(last) {
 				last = t.Updated
 			}
@@ -746,7 +749,15 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 		// in a row asking for the same thing with the same progress are
 		// stuck, not working: wait for the interval instead.
 		follow := latest != nil && latest.Status == queue.StatusDone && latest.Next != "" && !stalled(before, latest)
-		if pending || !(follow || standingDue(o, last, lastCreated, time.Now())) {
+		if pending {
+			continue
+		}
+		// An order whose runs keep failing or making no progress waits
+		// longer each time (see Backoff).
+		if o.At == "" {
+			o.IntervalMinutes = BackedOff(o.IntervalMinutes, runs)
+		}
+		if !(follow || standingDue(o, last, lastCreated, time.Now())) {
 			continue
 		}
 		kind := o.Kind
@@ -770,6 +781,52 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 		added++
 	}
 	return added
+}
+
+// maxBackoff caps how long an order's interval grows while it fails.
+const maxBackoff = 6 * time.Hour
+
+// Backoff is how many times its interval a standing order waits before its
+// next run: doubled for each of its latest runs in a row that failed or
+// made no progress (the same work left as the run before, none at all
+// included, and no follow-up asked for), up to 32 times (BackedOff caps it at 6 hours); 1 once a run
+// goes well. runs are
+// the order's finished runs in any order; why says what the runs did.
+func Backoff(runs []*queue.Task) (int, string) {
+	rs := append([]*queue.Task(nil), runs...)
+	sort.Slice(rs, func(i, j int) bool { return rs[i].Created.After(rs[j].Created) })
+	n, failed := 0, 0
+	for i, t := range rs {
+		if t.Status == queue.StatusCancelled {
+			continue
+		}
+		// The same work left as last time, nothing chained: stuck, or (at 0)
+		// nothing to do.
+		stuck := t.Status == queue.StatusDone && t.Next == "" && (t.NoProgress || t.Backlog != nil &&
+			i+1 < len(rs) && rs[i+1].Backlog != nil && *rs[i+1].Backlog == *t.Backlog)
+		if t.Status != queue.StatusFailed && !stuck {
+			break // a run that went well ends the streak
+		}
+		if t.Status == queue.StatusFailed {
+			failed++
+		}
+		n++
+	}
+	if n == 0 {
+		return 1, ""
+	}
+	why := fmt.Sprintf("%d runs in a row made no progress", n)
+	if failed == n {
+		why = fmt.Sprintf("%d runs in a row failed", n)
+	}
+	return 1 << min(n, 5), why
+}
+
+// BackedOff is an order's interval in minutes after Backoff, at most 6
+// hours (or the interval itself, if longer).
+func BackedOff(minutes float64, runs []*queue.Task) float64 {
+	f, _ := Backoff(runs)
+	return min(minutes*float64(f), max(maxBackoff.Minutes(), minutes))
 }
 
 // stalled reports whether a chained tick repeated the one before it: the

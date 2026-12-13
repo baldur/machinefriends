@@ -168,6 +168,7 @@ func TestInboxListsWhatNeedsYou(t *testing.T) {
 		{ID: "g1", Source: "standing:gmail", Status: queue.StatusFailed, Note: "exit status 1", Updated: ago(10)},
 		{ID: "g2", Source: "standing:gmail", Status: queue.StatusFailed, Note: "exit status 1", Updated: ago(50)},
 		{ID: "g3", Source: "standing:gmail", Status: queue.StatusDone, Updated: ago(90)},
+		{ID: "g4", Source: "standing:gmail", Status: queue.StatusQueued, Note: "waiting: you're using the computer", Updated: ago(1)},
 		{ID: "s1", Source: "standing:s3", Status: queue.StatusFailed, Updated: ago(50)},
 		{ID: "s2", Source: "standing:s3", Status: queue.StatusDone, Updated: ago(10)},
 		{ID: "once", Title: "one-off", Status: queue.StatusFailed, Note: "setup failed", Updated: ago(40)},
@@ -185,7 +186,8 @@ func TestInboxListsWhatNeedsYou(t *testing.T) {
 		t.Errorf("inbox:\n got  %s\n want %s", strings.Join(got, " "), want)
 	}
 	for _, it := range Inbox(tasks, now) {
-		if it.ID == "g1" && (it.Count != 2 || !strings.Contains(it.Detail, "failed 2 times in a row")) {
+		if it.ID == "g1" && (it.Count != 2 || !strings.Contains(it.Detail, "failed 2 times in a row") ||
+			!strings.Contains(it.Detail, "the next run is queued (waiting: you're using the computer)")) {
 			t.Errorf("failures in a row are counted: %+v", it)
 		}
 		if it.Kind == InboxApplied && it.Waiting() {

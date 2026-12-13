@@ -122,13 +122,14 @@ type Task struct {
 	Control     string    `json:"control,omitempty"` // "pause" or "cancel", read by the task process
 	Parent      string    `json:"parent,omitempty"`
 	Children    []string  `json:"children,omitempty"`
-	Group       string    `json:"group,omitempty"`    // same prompt sent to several models
-	After       string    `json:"after,omitempty"`    // a task that must finish first; its branch is this task's base
-	Source      string    `json:"source,omitempty"`   // whose work it is, for fair shares: "standing:photos"; empty means its project
-	WaitFor     string    `json:"wait_for,omitempty"` // don't start before this task has finished, however it ended
-	Backlog     *Backlog  `json:"backlog,omitempty"`  // what a command reported is left of its work
-	Next        string    `json:"next,omitempty"`     // a command's request to its standing order: "now", or a task ID to run after
-	Lease       *Lease    `json:"lease,omitempty"`    // for KindLease
+	Group       string    `json:"group,omitempty"`       // same prompt sent to several models
+	After       string    `json:"after,omitempty"`       // a task that must finish first; its branch is this task's base
+	Source      string    `json:"source,omitempty"`      // whose work it is, for fair shares: "standing:photos"; empty means its project
+	WaitFor     string    `json:"wait_for,omitempty"`    // don't start before this task has finished, however it ended
+	Backlog     *Backlog  `json:"backlog,omitempty"`     // what a command reported is left of its work
+	Next        string    `json:"next,omitempty"`        // a command's request to its standing order: "now", or a task ID to run after
+	NoProgress  bool      `json:"no_progress,omitempty"` // a command reported that it made no progress
+	Lease       *Lease    `json:"lease,omitempty"`       // for KindLease
 	Created     time.Time `json:"created"`
 	Updated     time.Time `json:"updated"`
 	PID         int       `json:"pid,omitempty"`
@@ -160,11 +161,19 @@ type Task struct {
 	Applied       time.Time                 `json:"applied,omitzero"`         // when apply ran (a data task's results handed to the project's apply command)
 	AppliedCommit string                    `json:"applied_commit,omitempty"` // the commit auto-apply made in the project
 	Reverted      string                    `json:"reverted,omitempty"`       // the commit that undid AppliedCommit
+	Assumptions   []string                  `json:"assumptions,omitempty"`    // questions it went ahead without asking (see MayAssume)
 	Checks        string                    `json:"checks,omitempty"`         // "passed", "none" (code tasks)
 	Reviews       []Review                  `json:"reviews,omitempty"`
 	Verdict       string                    `json:"verdict,omitempty"`
 	Confidence    float64                   `json:"confidence,omitempty"`
 	Evidence      []string                  `json:"evidence,omitempty"`
+}
+
+// MayAssume reports whether the task goes ahead with a cautious assumption
+// instead of waiting for an answer to its first question: data tasks, and
+// work queued by a standing order (a chore), except code changes.
+func (t *Task) MayAssume() bool {
+	return t.Kind == KindData || strings.HasPrefix(t.Source, "standing:") && t.Kind != KindAgent
 }
 
 // CurrentStage is the stage the task runs next.
@@ -411,6 +420,10 @@ type ProjectConfig struct {
 	// passed and its confidence is high enough. It never pushes. Absent:
 	// every change waits for `machinefriends apply`.
 	AutoApply *AutoApply `json:"auto_apply,omitempty"`
+	// QuestionHours lets a code task that asked a question go ahead with a
+	// cautious assumption after this many hours without an answer. 0: it
+	// waits for the answer.
+	QuestionHours float64 `json:"question_hours,omitempty"`
 }
 
 // AutoApply is a project's rule for committing changes by itself; {} takes

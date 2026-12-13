@@ -8,7 +8,7 @@ budget), its checks (a verdict, a confidence and the evidence) and its
 privacy rules.
 
 This page is the **client contract**: the commands, JSON and exit codes a
-client may rely on. It has a version, `contract_version` (now `1.0.0`). Within
+client may rely on. It has a version, `contract_version` (now `1.1.0`). Within
 a major version, fields are only added, never renamed or removed; ignore
 fields you don't know.
 
@@ -35,8 +35,8 @@ machinefriends capabilities --json
 
 ```json
 {
-  "version": "0.13.0",
-  "contract_version": "1.0.0",
+  "version": "0.15.0",
+  "contract_version": "1.1.0",
   "written": "2026-12-12T09:30:00Z",
   "worker": {
     "installed": true,
@@ -132,7 +132,8 @@ Fields covered by the contract (others may appear):
 | `question` | with `needs-input`: answer with `machinefriends answer ID "..."` |
 | `verdict`, `confidence`, `evidence` | `accepted`, `uncertain` or `rejected`; 0–1; the reasons |
 | `result` | the answer, or a summary of the results |
-| `artifacts` | result files, e.g. `out/results.jsonl` (one JSON object per input, with `item`) and `results.csv` |
+| `artifacts` | result files, e.g. `out/results.jsonl` (one JSON object per input, with `item`, and `_check` once checked: `ok` or `wrong: why`) and `results.csv` (with a `check` column) |
+| `assumptions` | questions the task went ahead without asking, on the most cautious reading (1.1) |
 | `branch`, `base`, `diff_stat` | code tasks: the change waiting for review |
 | `cost_usd` | cloud spending on this task |
 | `exit_code` | what `wait` would exit with |
@@ -153,6 +154,20 @@ Fields covered by the contract (others may appear):
 
 `submit` without `--wait` exits 0 once the task is queued, and non-zero with
 a message on stderr if it couldn't be.
+
+### When the work isn't all good, or raises a question
+
+A data task's results are checked item by item. Items judged wrong are done
+again, alone, with the checker's reason; items judged correct are kept. So
+even a `rejected` or `uncertain` batch tells you which items you can use:
+the ones whose `_check` is `ok`.
+
+A data task, or work queued by a chore, doesn't stop at a question: it goes
+ahead on the most cautious reading and lists the question in `assumptions`
+(its confidence is a little lower). Code tasks still ask (`needs-input`),
+unless the project sets `question_hours`. Your program can answer a question
+afterwards with `machinefriends answer ID "..."`, which runs the task again
+with the answer.
 
 ## Run your own GPU work in turn: `lease`
 

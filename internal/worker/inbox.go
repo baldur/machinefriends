@@ -21,6 +21,7 @@ const (
 	InboxReview   = "review"
 	InboxBlocked  = "blocked"
 	InboxFailing  = "failing"
+	InboxDecided  = "decided" // went ahead without you; not waiting
 	InboxApplied  = "applied" // done for you; not waiting
 )
 
@@ -38,7 +39,7 @@ type InboxItem struct {
 }
 
 // Waiting reports whether the item needs the person (applied ones don't).
-func (i InboxItem) Waiting() bool { return i.Kind != InboxApplied }
+func (i InboxItem) Waiting() bool { return i.Kind != InboxApplied && i.Kind != InboxDecided }
 
 const (
 	inboxFailedFor  = 72 * time.Hour     // one-off failures shown this long
@@ -53,6 +54,14 @@ func Inbox(tasks []*queue.Task, now time.Time) []InboxItem {
 			Action: action, Since: t.Updated, Key: kind + ":" + t.ID})
 	}
 	bySource := map[string][]*queue.Task{}
+	pending := map[string]*queue.Task{} // a source's next run, queued or running
+	for _, t := range tasks {
+		if t.Source != "" && (t.Status == queue.StatusQueued || t.Status == queue.StatusRunning) {
+			if p := pending[t.Source]; p == nil || t.Status == queue.StatusRunning {
+				pending[t.Source] = t
+			}
+		}
+	}
 	for _, t := range tasks {
 		if t.Kind == queue.KindLease { // another program's own business
 			continue
@@ -69,6 +78,14 @@ func Inbox(tasks []*queue.Task, now time.Time) []InboxItem {
 			add(InboxReview, t, detail, action)
 		case t.Status == queue.StatusBlocked && !strings.HasPrefix(t.Note, "the task it builds on"):
 			add(InboxBlocked, t, t.Note, fmt.Sprintf("machinefriends retry %s   (or cancel %s)", t.ID, t.ID))
+		case len(t.Assumptions) > 0 && t.Status != queue.StatusNeedsInput && now.Sub(t.Updated) < inboxAppliedFor:
+			items = append(items, InboxItem{Kind: InboxDecided, Task: t, ID: t.ID, Title: t.Title,
+				Detail: "went ahead without asking, on the most cautious reading: " + strings.Join(t.Assumptions, " · "),
+				Action: fmt.Sprintf("machinefriends answer %s \"...\"   (runs it again with your answer)", t.ID),
+				Since:  t.Updated, Key: InboxDecided + ":" + t.ID})
+		case t.Status == queue.StatusCancelled && strings.HasPrefix(t.Note, UnblockedPrefix) && now.Sub(t.Updated) < inboxAppliedFor:
+			items = append(items, InboxItem{Kind: InboxDecided, Task: t, ID: t.ID, Title: t.Title, Detail: t.Note,
+				Action: "machinefriends retry " + t.ID, Since: t.Updated, Key: InboxDecided + ":" + t.ID})
 		case t.AppliedCommit != "" && t.Reverted == "" && now.Sub(t.Applied) < inboxAppliedFor:
 			items = append(items, InboxItem{Kind: InboxApplied, Task: t, ID: t.ID, Title: t.Title,
 				Detail: "commit " + short(t.AppliedCommit) + " in " + t.Project,
@@ -97,12 +114,21 @@ func Inbox(tasks []*queue.Task, now time.Time) []InboxItem {
 			continue
 		}
 		last := ts[0]
+		detail := fmt.Sprintf("failed %s in a row since %s: %s", times(n), ts[n-1].Updated.Format("Jan 2 15:04"), last.Note)
+		if p := pending[source]; p != nil && p.Status == queue.StatusRunning {
+			detail += " · the next run is running now"
+		} else if p != nil {
+			detail += " · the next run is queued"
+			if p.Note != "" {
+				detail += " (" + p.Note + ")"
+			}
+		}
 		items = append(items, InboxItem{Kind: InboxFailing, Task: last, ID: last.ID, Title: source,
-			Detail: fmt.Sprintf("failed %s in a row since %s: %s", times(n), ts[n-1].Updated.Format("Jan 2 15:04"), last.Note),
+			Detail: detail,
 			Action: fmt.Sprintf("machinefriends show %s --log", last.ID), Count: n, Since: ts[n-1].Updated,
 			Key: InboxFailing + ":" + source})
 	}
-	order := map[string]int{InboxQuestion: 0, InboxReview: 1, InboxBlocked: 2, InboxFailing: 3, InboxApplied: 4}
+	order := map[string]int{InboxQuestion: 0, InboxReview: 1, InboxBlocked: 2, InboxFailing: 3, InboxDecided: 4, InboxApplied: 5}
 	sort.SliceStable(items, func(a, b int) bool {
 		if order[items[a].Kind] != order[items[b].Kind] {
 			return order[items[a].Kind] < order[items[b].Kind]
@@ -151,7 +177,7 @@ func (iw *inboxWatch) newItems(items []InboxItem) []InboxItem {
 
 // NotificationText is the one notification for a set of new inbox items.
 func NotificationText(fresh []InboxItem) string {
-	var waiting, applied []string
+	var waiting, applied, decided []string
 	for _, it := range fresh {
 		what := it.Title
 		if len([]rune(what)) > 50 {
@@ -168,6 +194,8 @@ func NotificationText(fresh []InboxItem) string {
 			waiting = append(waiting, "failing: "+what)
 		case InboxApplied:
 			applied = append(applied, what)
+		case InboxDecided:
+			decided = append(decided, what)
 		}
 	}
 	var parts []string
@@ -178,6 +206,9 @@ func NotificationText(fresh []InboxItem) string {
 	}
 	if len(applied) > 0 {
 		parts = append(parts, "applied: "+strings.Join(applied, "; "))
+	}
+	if len(decided) > 0 {
+		parts = append(parts, "went ahead without you: "+strings.Join(decided, "; "))
 	}
 	if len(parts) == 0 {
 		return ""

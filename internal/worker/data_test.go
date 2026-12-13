@@ -94,7 +94,11 @@ func TestDataTaskSecondPassAgreement(t *testing.T) {
 		t.Errorf("two passes agreeing on 2 of 3 should leave it uncertain: %s %v", got.Verdict, got.Evidence)
 	}
 	rows := readCSV(t, got.ID)
-	if rows[0][len(rows[0])-2] != "agree" || rows[3][len(rows[3])-2] != "false" || rows[1][len(rows[1])-2] != "true" {
+	col := map[string]int{}
+	for i, h := range rows[0] {
+		col[h] = i
+	}
+	if rows[3][col["agree"]] != "false" || rows[1][col["agree"]] != "true" || rows[1][col["check"]] != "ok" {
 		t.Errorf("results.csv should mark disagreements: %v", rows)
 	}
 }
@@ -169,5 +173,87 @@ func TestThoroughNeedsTwoEvaluators(t *testing.T) {
 	cfg.Models = []config.ModelSpec{testkit.Spec("small", 2, false), testkit.Spec("big", 3, false), testkit.Spec("other", 3, false)}
 	if s, _, _ := chooseModel(second, cfg, MachineState{}, 1, true, true, 0); s == nil || s.Name != "other" {
 		t.Errorf("the second evaluator must differ from the first, got %v", s)
+	}
+}
+
+// An item judged wrong is done again alone, with the evaluator's reason;
+// the items judged correct are kept, and the batch is accepted once the
+// redone item passes.
+func TestOnlyTheItemsJudgedWrongAreDoneAgain(t *testing.T) {
+	contract := &queue.Contract{Goal: "classify", Mode: "per_item", Fields: map[string]string{"sentiment": "positive|negative|neutral"}}
+	got, f := runData(t, &queue.Task{Prompt: "classify", Rigor: "quick", Assessed: true, Contract: contract}, reviews,
+		msg(`{"sentiment":"positive"}`), msg(`{"sentiment":"negative"}`), msg(`{"sentiment":"positive"}`),
+		msg(`{"items":[{"item":"a.txt","correct":true},{"item":"b.txt","correct":true},{"item":"c.txt","correct":false,"why":"it is lukewarm, so neutral"}],"summary":"c is off"}`),
+		msg(`{"sentiment":"neutral"}`),
+		msg(`{"items":[{"item":"c.txt","correct":true}],"summary":"fixed"}`),
+	)
+	if roles(got) != "execute:executed evaluate:revise execute:executed evaluate:accept" || got.Verdict != queue.VerdictAccepted {
+		t.Fatalf("one item sent back, then accepted: %s %s (%s)", got.Verdict, roles(got), got.Note)
+	}
+	reqs := f.RequestsFor("fakemodel")
+	redo := fmt.Sprint(reqs[4]["messages"])
+	if !strings.Contains(redo, "it is lukewarm, so neutral") || strings.Contains(redo, "broke on day one") {
+		t.Errorf("only c is done again, with the reason it was wrong: %s", redo)
+	}
+	if eval := fmt.Sprint(reqs[5]["messages"]); strings.Contains(eval, "a.txt") {
+		t.Errorf("items already judged correct aren't checked again: %s", eval)
+	}
+	rows := readCSV(t, got.ID)
+	col := map[string]int{}
+	for i, h := range rows[0] {
+		col[h] = i
+	}
+	if rows[3][col["sentiment"]] != "neutral" || rows[1][col["check"]] != "ok" || rows[3][col["check"]] != "ok" {
+		t.Errorf("results.csv = %v", rows)
+	}
+}
+
+// When the strongest model the task may use is still wrong after the
+// revisions, the rejection is final, and the results say which items were
+// judged correct, so the client can still use them.
+func TestARejectedBatchKeepsItsGoodItemsMarked(t *testing.T) {
+	contract := &queue.Contract{Goal: "classify", Mode: "per_item", Fields: map[string]string{"sentiment": "positive|negative|neutral"}}
+	got, _ := runData(t, &queue.Task{Prompt: "classify", Rigor: "quick", Assessed: true, Contract: contract}, reviews,
+		msg(`{"sentiment":"positive"}`), msg(`{"sentiment":"positive"}`), msg(`{"sentiment":"positive"}`),
+		msg(`{"items":[{"item":"a.txt","correct":true},{"item":"b.txt","correct":false,"why":"negative"},{"item":"c.txt","correct":false,"why":"neutral"}]}`),
+		msg(`{"sentiment":"positive"}`), msg(`{"sentiment":"neutral"}`),
+		msg(`{"items":[{"item":"b.txt","correct":false,"why":"still negative"},{"item":"c.txt","correct":true}]}`),
+		msg(`{"sentiment":"positive"}`),
+		msg(`{"items":[{"item":"b.txt","correct":false,"why":"it says it broke"}]}`),
+	)
+	if got.Status != queue.StatusFailed || got.Verdict != queue.VerdictRejected || got.Rounds["revise"] != 2 {
+		t.Fatalf("rejected after two revisions: %s %s %v (%s)", got.Status, got.Verdict, got.Rounds, roles(got))
+	}
+	if !strings.Contains(strings.Join(got.Evidence, " "), "items checked: 2 correct, 1 wrong, 0 not checked") {
+		t.Errorf("evidence = %v", got.Evidence)
+	}
+	res := readResults(resultsPath(got.ID, 0))
+	if len(res) != 3 || res["c.txt"].Fields["sentiment"] != "neutral" {
+		t.Errorf("all results stay, with the fixed ones: %+v", res)
+	}
+	data, _ := os.ReadFile(resultsPath(got.ID, 0))
+	if !strings.Contains(string(data), `"_check":"ok"`) || !strings.Contains(string(data), `"_check":"wrong: it says it broke"`) {
+		t.Errorf("results.jsonl marks each checked item: %s", data)
+	}
+}
+
+// A data task doesn't stop at a question: it goes ahead on the most
+// cautious reading, says so, and its confidence shows it.
+func TestADataTaskGoesAheadInsteadOfAsking(t *testing.T) {
+	got, f := runData(t, &queue.Task{Prompt: "classify the sentiment of each review", Rigor: "quick",
+		Schema: map[string]string{"sentiment": "positive|negative|neutral"}}, reviews,
+		msg(`{"decision":"clarify","question":"Is a lukewarm review neutral or negative?"}`),
+		msg(`{"decision":"accept","confidence":0.8,"contract":{"goal":"Assumed: lukewarm is neutral. Label each review."}}`),
+		msg(`{"sentiment":"positive"}`), msg(`{"sentiment":"negative"}`), msg(`{"sentiment":"neutral"}`),
+		msg(`{"items":[{"item":"a.txt","correct":true},{"item":"b.txt","correct":true},{"item":"c.txt","correct":true}]}`),
+	)
+	if got.Status != queue.StatusDone || len(got.Assumptions) != 1 || !strings.Contains(got.Assumptions[0], "lukewarm") {
+		t.Fatalf("it went ahead and noted the question: %s %v (%s)", got.Status, got.Assumptions, roles(got))
+	}
+	if again := fmt.Sprint(f.RequestsFor("fakemodel")[1]["messages"]); !strings.Contains(again, "Do not choose clarify") || !strings.Contains(again, "lukewarm") {
+		t.Errorf("the second understanding is told not to ask again: %s", again)
+	}
+	if !strings.Contains(strings.Join(got.Evidence, " "), "went ahead without asking") {
+		t.Errorf("the evidence says so: %v", got.Evidence)
 	}
 }

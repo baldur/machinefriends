@@ -146,6 +146,9 @@ with it:
 - **Failing**: recurring work (a standing order, a chore, another program's
   source) whose latest run failed, one line each with the number of failures
   in a row; and one-off tasks that failed in the last three days;
+- **Decided without you**: tasks that went ahead without asking, with the
+  question (`answer` runs one again with your answer), and chore tasks
+  cancelled so their chore could carry on (`retry`), from the last week;
 - **Applied for you**: what auto-apply committed in the last week
   (`revert`).
 
@@ -492,6 +495,42 @@ sample of five items itself. With `--rigor thorough`, a second model from
 another family does its own pass over every item; `results.csv` shows both
 answers and whether they agree, and the agreement rate is the main evidence
 for the confidence.
+
+**Item by item.** The checker's verdict on each item it looked at is kept
+(`out/checks.json`). When some sampled items are wrong, only those (and any
+without a usable reply) are done again, by the same model, each with the
+checker's reason; when most of the sample was wrong, the items nobody
+checked are done again too. Items judged correct stay. The next check looks
+at the redone items and a fresh sample. After the revisions, a stronger
+model the task may use does the items not yet judged correct; without one,
+the verdict is final. Either way `results.csv` (`check` column) and
+`results.jsonl` (`_check`) say which items were judged `ok` or `wrong`, so a
+batch that isn't accepted as a whole still gives you the items that are.
+
+## Not waiting for you
+
+Work shouldn't stop because nobody is there to answer:
+
+- **Questions.** A data task, or work a chore queued, goes ahead on the most
+  cautious reading instead of asking (never anything destructive; where
+  unsure, "maybe" or "keep"), writes the assumption into its contract and
+  evidence, and has a little less confidence. If it asks a second time
+  after that, the question waits for you. Code tasks ask, unless the
+  project's `.machinefriends.json` sets `"question_hours": 12`: then they go
+  ahead on the most cautious reading after that many hours. `machinefriends
+  answer ID "..."` works afterwards too: the task runs again with the answer.
+- **Stuck chores.** A task queued by a standing order that has waited for an
+  answer, or been blocked, longer than `worker.unblock_hours` (6 by default;
+  negative turns it off) is cancelled, so the order carries on: its next
+  tick sees the batch cancelled and moves on.
+- **Failing or stuck orders.** A standing order whose runs keep failing, or
+  make no progress (the same work left as the run before, or a report with
+  `"progress": false`), waits twice as long after each such run, up to 6
+  hours; a run that goes well resets it. `status` shows the longer interval
+  (`10 min → 1h20m`) and why.
+
+What happened while you were away is in `machinefriends inbox`, under
+"Decided without you".
 
 ## Rigor
 

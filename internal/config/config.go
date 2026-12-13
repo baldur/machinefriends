@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Bedrock support: a slot or queued task whose model is "bedrock:<model id>"
@@ -137,6 +138,10 @@ type Config struct {
 		// NoNotifications turns off the macOS notification the worker shows
 		// when something new needs you (see `machinefriends inbox`).
 		NoNotifications bool `json:"no_notifications,omitempty"`
+		// UnblockHours: a task queued by a standing order that has waited
+		// this long for an answer, or been blocked, is cancelled so the
+		// order carries on. 0 means 6; negative turns it off.
+		UnblockHours float64 `json:"unblock_hours,omitempty"`
 	} `json:"worker"`
 	// Roles: sampling options per pipeline stage (understand, confirm,
 	// execute, evaluate), optionally per task kind as "execute:chat".
@@ -402,6 +407,19 @@ func (c Config) RoleOptions(role, kind string) map[string]any {
 		}
 	}
 	return out
+}
+
+// UnblockAfter is how long a standing order's task may wait for an answer
+// or stay blocked before it is cancelled; 0 means never.
+func (c Config) UnblockAfter() time.Duration {
+	switch h := c.Worker.UnblockHours; {
+	case h < 0:
+		return 0
+	case h == 0:
+		return 6 * time.Hour
+	default:
+		return time.Duration(h * float64(time.Hour))
+	}
 }
 
 func (c Config) MaxStrength() int {

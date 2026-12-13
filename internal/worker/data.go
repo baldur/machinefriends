@@ -159,7 +159,7 @@ func readResults(path string) map[string]itemResult {
 		}
 		r := itemResult{Item: raw["item"], Error: raw["_error"], Fields: map[string]string{}}
 		for k, v := range raw {
-			if k != "item" && k != "_error" && k != "_model" {
+			if k != "item" && !strings.HasPrefix(k, "_") { // _error, _model, _check
 				r.Fields[k] = v
 			}
 		}
@@ -272,6 +272,7 @@ func runDataTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, opts
 	a.OnStats = onStats
 	instruction := executeInstruction(t) + "\n\nDo the task for ONE item: the one below. " + fieldsPrompt(t.Contract.Fields)
 	items := queue.InputFiles(t.ID)
+	checks := readChecks(t.ID)
 	ui.Current.SlotBegin(a.Name, fmt.Sprintf("execute · %s · %d items", spec.Name, len(items)), t.Prompt)
 	errorsN := 0
 	for i, item := range items {
@@ -282,7 +283,11 @@ func runDataTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, opts
 			return plain(errorOutcome(ctx, err))
 		}
 		fu.progress(fmt.Sprintf("item %d/%d: %s", i+1, len(items), item), 0)
-		m, err := itemMessage(t, item, instruction)
+		itemInstruction := instruction
+		if c := checks[item]; c.Redone && c.Why != "" {
+			itemInstruction += "\n\nA reviewer judged your previous answer for this item wrong: " + c.Why
+		}
+		m, err := itemMessage(t, item, itemInstruction)
 		if err != nil {
 			return plain("failed", err.Error())
 		}
@@ -378,7 +383,8 @@ func writeCSV(t *queue.Task) {
 		}
 		header = append(header, "agree")
 	}
-	header = append(header, "error")
+	header = append(header, "check", "error")
+	checks := readChecks(t.ID)
 	f, err := os.Create(filepath.Join(queue.OutDir(t.ID), "results.csv"))
 	if err != nil {
 		return
@@ -403,7 +409,8 @@ func writeCSV(t *queue.Task) {
 				errText = strings.TrimSpace(errText + " second pass: " + r2.Error)
 			}
 		}
-		w.Write(append(row, errText))
+		c, checked := checks[item]
+		w.Write(append(row, checkLabel(c, checked), errText))
 	}
 	w.Flush()
 }
@@ -555,55 +562,104 @@ func runEvaluateItems(ctx context.Context, t *queue.Task, spec config.ModelSpec,
 			t.Passes[0], t.Passes[1], agreed, len(items), agreement*100))
 	}
 
-	// The evaluator looks at a sample of items itself.
-	sample := sampleItems(t.ID, items, evalSample)
-	var b strings.Builder
-	b.WriteString("You are checking the results of a task done item by item. For each item below, look at the item and decide whether the result given for it is correct according to the contract. Do NOT redo the task beyond checking.\n\n")
-	b.WriteString("TASK:\n" + t.Prompt + "\n\nCONTRACT:\n" + contractText(t.Contract) + "\n")
-	if len(flags) > 0 {
-		b.WriteString("WARNINGS from checking all results automatically:\n- " + strings.Join(flags, "\n- ") + "\n\n")
-	}
-	msg := llm.Message{Role: "user"}
-	for i, it := range sample {
-		r := first[it]
-		result, _ := json.Marshal(r.Fields)
-		if r.Error != "" {
-			result = []byte("(no usable result: " + r.Error + ")")
+	// The evaluator looks at a sample of items itself: items done again
+	// after being judged wrong, then a fresh sample of items nobody has
+	// checked yet. Items already judged correct aren't checked again.
+	checks := readChecks(t.ID)
+	var redone, unchecked []string
+	for _, it := range items {
+		switch c, ok := checks[it]; {
+		case ok && c.Redone:
+			redone = append(redone, it)
+		case !ok:
+			unchecked = append(unchecked, it)
 		}
-		if queue.IsImage(it) {
-			img, err := loadImage(t, it)
-			if err != nil {
-				continue
+	}
+	if len(redone) > 2*evalSample {
+		redone = sampleItems(t.ID+"/redone", redone, 2*evalSample)
+	}
+	fresh := evalSample - len(redone)
+	if len(redone) > 0 {
+		fresh = max(fresh, 2) // keep measuring the items nobody has looked at
+	}
+	seed := t.ID // the first round's sample stays what it always was
+	if r := t.Rounds["revise"]; r > 0 {
+		seed = fmt.Sprintf("%s/%d", t.ID, r)
+	}
+	sample := append(append([]string(nil), redone...), sampleItems(seed, unchecked, max(fresh, 0))...)
+	sort.Strings(sample)
+
+	var j sampleJudgement
+	readable := true
+	if len(sample) > 0 {
+		var b strings.Builder
+		b.WriteString("You are checking the results of a task done item by item. For each item below, look at the item and decide whether the result given for it is correct according to the contract. Do NOT redo the task beyond checking.\n\n")
+		b.WriteString("TASK:\n" + t.Prompt + "\n\nCONTRACT:\n" + contractText(t.Contract) + "\n")
+		if len(flags) > 0 {
+			b.WriteString("WARNINGS from checking all results automatically:\n- " + strings.Join(flags, "\n- ") + "\n\n")
+		}
+		msg := llm.Message{Role: "user"}
+		for i, it := range sample {
+			r := first[it]
+			result, _ := json.Marshal(r.Fields)
+			if r.Error != "" {
+				result = []byte("(no usable result: " + r.Error + ")")
 			}
-			msg.Images = append(msg.Images, img)
-			fmt.Fprintf(&b, "ITEM %d: %s (attached image %d)\nRESULT: %s\n\n", i+1, it, len(msg.Images), result)
-		} else {
-			fmt.Fprintf(&b, "ITEM %d: %s\n```\n%s\n```\nRESULT: %s\n\n", i+1, it, readText(t, it, 3000), result)
+			if queue.IsImage(it) {
+				img, err := loadImage(t, it)
+				if err != nil {
+					continue
+				}
+				msg.Images = append(msg.Images, img)
+				fmt.Fprintf(&b, "ITEM %d: %s (attached image %d)\nRESULT: %s\n\n", i+1, it, len(msg.Images), result)
+			} else {
+				fmt.Fprintf(&b, "ITEM %d: %s\n```\n%s\n```\nRESULT: %s\n\n", i+1, it, readText(t, it, 3000), result)
+			}
 		}
-	}
-	b.WriteString(`Reply with JSON only:
+		b.WriteString(`Reply with JSON only:
 {"items": [{"item": "name", "correct": true | false, "why": "short"}],
  "summary": "one sentence"}`)
-	msg.Content = b.String()
-	a := roleAgent(spec, opts, 1)
-	a.OnStats = onStats
-	ui.Current.SlotBegin(a.Name, "evaluate · "+spec.Name, t.Prompt)
-	reply, err := a.Call(ctx, []llm.Message{msg}, nil, true)
-	if err != nil {
-		return plain(errorOutcome(ctx, err))
+		msg.Content = b.String()
+		a := roleAgent(spec, opts, 1)
+		a.OnStats = onStats
+		ui.Current.SlotBegin(a.Name, "evaluate · "+spec.Name, t.Prompt)
+		reply, err := a.Call(ctx, []llm.Message{msg}, nil, true)
+		if err != nil {
+			return plain(errorOutcome(ctx, err))
+		}
+		readable = parseJSONReply(reply.Content, &j) && len(j.Items) > 0
+	} else {
+		j.Summary = "every item was already checked and judged correct"
 	}
-	var j sampleJudgement
-	readable := parseJSONReply(reply.Content, &j) && len(j.Items) > 0
-	correct := 0
+	inSample := map[string]bool{}
+	for _, it := range sample {
+		inSample[it] = true
+	}
+	correct, judged := 0, 0
 	var problems []string
+	redo := map[string]bool{} // items to do again
 	for _, it := range j.Items {
+		if !inSample[it.Item] {
+			continue // a name the evaluator made up
+		}
+		judged++
+		checks[it.Item] = itemCheck{OK: it.Correct, Why: it.Why, By: spec.Name}
 		if it.Correct {
 			correct++
 		} else {
 			problems = append(problems, it.Item+": "+it.Why)
+			redo[it.Item] = true
 		}
 	}
-	accuracy := float64(correct) / float64(max(1, len(j.Items)))
+	if !readable {
+		judged = 0
+	}
+	accuracy := 1.0
+	if judged > 0 {
+		accuracy = float64(correct) / float64(judged)
+	} else if len(sample) > 0 {
+		accuracy = 0
+	}
 	verdict := queue.VerdictAccepted
 	review := queue.Review{Model: spec.Name, Summary: j.Summary, Problems: problems}
 	switch {
@@ -616,34 +672,118 @@ func runEvaluateItems(ctx context.Context, t *queue.Task, spec config.ModelSpec,
 	default:
 		review.Verdict = "accept"
 	}
-	if readable {
-		evidence = append(evidence, fmt.Sprintf("%s checked %d sampled items: %d correct", spec.Name, len(j.Items), correct))
+	if readable && len(sample) > 0 {
+		evidence = append(evidence, fmt.Sprintf("%s checked %d sampled items: %d correct", spec.Name, judged, correct))
 	}
 	if agreement >= 0 && agreement < 0.8 && verdict == queue.VerdictAccepted {
 		verdict = queue.VerdictUncertain // the two passes disagree too often
 	}
-	ui.Current.Print(fmt.Sprintf("\nevaluation by %s: %s (%d/%d sampled items correct)\n", spec.Name, verdict, correct, len(j.Items)))
+	ui.Current.Print(fmt.Sprintf("\nevaluation by %s: %s (%d/%d sampled items correct)\n", spec.Name, verdict, correct, judged))
+	for _, it := range items { // unusable replies and missing results are done again too
+		if r, ok := first[it]; !ok || r.Error != "" {
+			redo[it] = true
+		}
+	}
 
-	// A rejection goes to a stronger executor, from scratch, while the task
-	// may use one; otherwise it is final and the results stay.
+	// Not good enough, with revisions left: only the items judged wrong (and
+	// any without a usable result) are done again, by the same model, with
+	// the evaluator's reasons. When most of the sample was wrong, the items
+	// nobody checked are likely wrong too and are done again as well. Items
+	// judged correct stay.
+	single := len(t.Passes) <= 1
+	if verdict != queue.VerdictAccepted && readable && single && len(redo) > 0 && t.Rounds["revise"] < cfg.Worker.MaxRevisions {
+		if accuracy < 0.5 {
+			for _, it := range items {
+				if _, ok := checks[it]; !ok {
+					redo[it] = true
+				}
+			}
+		}
+		for it := range redo {
+			if c, ok := checks[it]; ok && !c.OK {
+				c.Redone = true
+				checks[it] = c
+			}
+		}
+		if err := dropResults(resultsPath(t.ID, 0), redo); err != nil {
+			return plain("failed", err.Error())
+		}
+		writeChecks(t.ID, checks)
+		kept := 0
+		for _, c := range checks {
+			if c.OK {
+				kept++
+			}
+		}
+		return stageResult{"revise", review.Summary, func(t *queue.Task) {
+			t.Reviews = append(t.Reviews, review)
+			if t.Rounds == nil {
+				t.Rounds = map[string]int{}
+			}
+			t.Rounds["revise"]++
+			t.Passes, t.Judged = nil, nil
+			t.Feedback = "- " + strings.Join(problems, "\n- ")
+			t.Stage, t.Status = queue.StageExecute, queue.StatusQueued
+			t.Note = fmt.Sprintf("%d item(s) sent back by %s (revision %d of %d); %d checked correct are kept",
+				len(redo), spec.Name, t.Rounds["revise"], cfg.Worker.MaxRevisions, kept)
+		}}
+	}
+
+	// Still rejected after the revisions: a stronger model the task may use
+	// does the rest again; items judged correct stay. Without one, the
+	// rejection is final and the results stay, marked item by item.
 	stronger := strengthOf(cfg, t.Executor) + 1
-	redo := verdict == queue.VerdictRejected && stronger <= MaxStrengthFor(cfg, t)
-	if redo {
-		for i := range t.Passes {
-			os.Remove(resultsPath(t.ID, i))
+	escalate := verdict == queue.VerdictRejected && stronger <= MaxStrengthFor(cfg, t)
+	if escalate {
+		if single {
+			keep := map[string]bool{}
+			for it, c := range checks {
+				if c.OK {
+					keep[it] = true
+				} else {
+					delete(checks, it)
+				}
+			}
+			rewriteResults(resultsPath(t.ID, 0), func(item string) bool { return keep[item] }, nil)
+			writeChecks(t.ID, checks)
+		} else {
+			for i := range t.Passes {
+				os.Remove(resultsPath(t.ID, i))
+			}
+			os.Remove(checksPath(t.ID))
+		}
+	} else {
+		writeChecks(t.ID, checks)
+		markResults(t.ID, checks)
+	}
+	ok, wrong := 0, 0
+	for _, it := range items {
+		if c, has := checks[it]; has && !c.Redone {
+			if c.OK {
+				ok++
+			} else {
+				wrong++
+			}
 		}
 	}
 	return stageResult{review.Verdict, review.Summary, func(t *queue.Task) {
 		t.Reviews = append(t.Reviews, review)
-		if redo {
+		if escalate {
 			t.MinStrength = max(t.MinStrength, stronger)
-			t.Passes, t.Result, t.Artifacts = nil, "", nil
+			t.Passes, t.Result, t.Artifacts, t.Judged = nil, "", nil, nil
+			delete(t.Rounds, "revise")
 			t.Feedback = "An earlier attempt was rejected: " + review.Summary + "\n- " + strings.Join(problems, "\n- ")
-			t.Stage, t.Status, t.Note = queue.StageExecute, queue.StatusQueued, fmt.Sprintf("rejected by %s; a model of strength %d+ starts over", spec.Name, stronger)
+			t.Stage, t.Status, t.Note = queue.StageExecute, queue.StatusQueued,
+				fmt.Sprintf("rejected by %s; a model of strength %d+ does the items not yet judged correct (%d kept)", spec.Name, stronger, ok)
 			return
 		}
+		writeCSV(t)
 		finalize(t, verdict, flags, false, cfg)
 		t.Evidence = append(evidence, t.Evidence...)
+		if ok+wrong > 0 {
+			t.Evidence = append(t.Evidence, fmt.Sprintf("items checked: %d correct, %d wrong, %d not checked (the check column in results.csv)",
+				ok, wrong, len(items)-ok-wrong))
+		}
 		switch {
 		case agreement >= 0:
 			t.Confidence = clampConfidence(t.Confidence + (agreement-0.85)*0.6)

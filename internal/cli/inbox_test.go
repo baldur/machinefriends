@@ -86,3 +86,31 @@ func TestRetryComesBackToTheStrongestModelTheTaskMayUse(t *testing.T) {
 		t.Errorf("queued again for the strongest local model: %s needs %d", got.Status, got.MinStrength)
 	}
 }
+
+// A task that went ahead without asking can be answered afterwards: it runs
+// again from the start with the answer.
+func TestAnsweringAQuestionItWentAheadWithout(t *testing.T) {
+	testkit.Home(t)
+	testkit.UseCapture(t)
+	task := &queue.Task{Kind: queue.KindData, Prompt: "label photos", Status: queue.StatusDone, Verdict: queue.VerdictAccepted,
+		Assumptions: []string{"keep the logos?"}, Result: "24 items"}
+	queue.Add(task)
+	os.MkdirAll(queue.OutDir(task.ID), 0755)
+	os.WriteFile(queue.OutDir(task.ID)+"/results.jsonl", []byte(`{"item":"a.jpg"}`+"\n"), 0644)
+	if err := Answer([]string{task.ID, "logos are junk"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := queue.Read(task.ID)
+	if got.Status != queue.StatusQueued || len(got.Assumptions) != 0 || got.Verdict != "" ||
+		!strings.Contains(got.Prompt, "Question: keep the logos?\nAnswer: logos are junk") {
+		t.Errorf("queued again with the answer: %+v", got)
+	}
+	if _, err := os.Stat(queue.OutDir(task.ID) + "/results.jsonl"); err == nil {
+		t.Error("the earlier results are cleared, so every item is done again")
+	}
+	plain := &queue.Task{Kind: queue.KindData, Prompt: "x", Status: queue.StatusDone}
+	queue.Add(plain)
+	if err := Answer([]string{plain.ID, "y"}); err == nil {
+		t.Error("a task with no question can't be answered")
+	}
+}

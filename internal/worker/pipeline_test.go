@@ -229,7 +229,7 @@ func runMore(t *testing.T, id string, replies ...llm.Message) (*queue.Task, *tes
 	if len(replies) > 0 {
 		f = testkit.StartFake(t, "fakemodel", replies...)
 	}
-	advancing := map[string]bool{"understood": true, "confirmed": true, "executed": true, "revise": true, "accepted": true}
+	advancing := map[string]bool{"understood": true, "confirmed": true, "executed": true, "revise": true, "accepted": true, "clarify": true}
 	for i := 0; i < 12; i++ {
 		cur, _ := queue.Read(id)
 		if cur.Status != queue.StatusQueued {
