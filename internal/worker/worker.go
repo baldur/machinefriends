@@ -121,6 +121,7 @@ func RunWorker(once bool) error {
 		machine := SampleMachine(cfg.Busy)
 		started := w.schedule(cfg, machine)
 		w.tellInbox(cfg.Worker.NoNotifications)
+		w.dailySummary(cfg)
 		w.saveState(cfg, machine)
 		w.recordSample(machine)
 		if once && started == 0 && len(w.Running) == 0 {
@@ -752,10 +753,15 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 		if pending {
 			continue
 		}
-		// An order whose runs keep failing or making no progress waits
-		// longer each time (see Backoff).
+		// An order whose runs keep failing or making no progress, or whose
+		// batches keep failing, waits longer each time (see Backoff), and
+		// doesn't chain straight into the next run.
+		_, batches := OrderTasks(tasks, group)
+		if FailedInARow(batches) >= minBatchFailures {
+			follow = false
+		}
 		if o.At == "" {
-			o.IntervalMinutes = BackedOff(o.IntervalMinutes, runs)
+			o.IntervalMinutes = BackedOff(o.IntervalMinutes, runs, batches)
 		}
 		if !(follow || standingDue(o, last, lastCreated, time.Now())) {
 			continue
@@ -786,13 +792,49 @@ func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 // maxBackoff caps how long an order's interval grows while it fails.
 const maxBackoff = 6 * time.Hour
 
+// OrderTasks splits a standing order's finished tasks into its runs (the
+// ticks themselves) and its batches (work the ticks submitted).
+func OrderTasks(tasks []*queue.Task, group string) (runs, batches []*queue.Task) {
+	for _, t := range tasks {
+		if !t.Finished() {
+			continue
+		}
+		switch {
+		case t.Group == group:
+			runs = append(runs, t)
+		case t.Source == group:
+			batches = append(batches, t)
+		}
+	}
+	return runs, batches
+}
+
+// FailedInARow counts the tasks that failed in a row, latest first
+// (cancelled ones don't count either way).
+func FailedInARow(ts []*queue.Task) int {
+	rs := append([]*queue.Task(nil), ts...)
+	sort.Slice(rs, func(i, j int) bool { return rs[i].Created.After(rs[j].Created) })
+	n := 0
+	for _, t := range rs {
+		if t.Status == queue.StatusCancelled {
+			continue
+		}
+		if t.Status != queue.StatusFailed {
+			break
+		}
+		n++
+	}
+	return n
+}
+
 // Backoff is how many times its interval a standing order waits before its
 // next run: doubled for each of its latest runs in a row that failed or
-// made no progress (the same work left as the run before, none at all
-// included, and no follow-up asked for), up to 32 times (BackedOff caps it at 6 hours); 1 once a run
-// goes well. runs are
-// the order's finished runs in any order; why says what the runs did.
-func Backoff(runs []*queue.Task) (int, string) {
+// made no progress (the same backlog as the run before, or "progress":
+// false, and no follow-up asked for), or for each of the batches it
+// submitted that failed in a row, whichever is more; up to 32 times
+// (BackedOff caps it at 6 hours); 1 once things go well. why says what
+// went wrong.
+func Backoff(runs, batches []*queue.Task) (int, string) {
 	rs := append([]*queue.Task(nil), runs...)
 	sort.Slice(rs, func(i, j int) bool { return rs[i].Created.After(rs[j].Created) })
 	n, failed := 0, 0
@@ -812,20 +854,28 @@ func Backoff(runs []*queue.Task) (int, string) {
 		}
 		n++
 	}
+	if b := FailedInARow(batches); b >= minBatchFailures && b > n {
+		return 1 << min(b, 5), commas(b) + " batches in a row failed"
+	}
 	if n == 0 {
 		return 1, ""
 	}
-	why := fmt.Sprintf("%d runs in a row made no progress", n)
+	why := commas(n) + " runs in a row made no progress"
 	if failed == n {
-		why = fmt.Sprintf("%d runs in a row failed", n)
+		why = commas(n) + " runs in a row failed"
 	}
 	return 1 << min(n, 5), why
 }
 
+// minBatchFailures is how many submitted batches must fail in a row before
+// an order stops chaining its next run and backs off: one failure may be
+// bad luck, and the chore tries the batch again.
+const minBatchFailures = 2
+
 // BackedOff is an order's interval in minutes after Backoff, at most 6
 // hours (or the interval itself, if longer).
-func BackedOff(minutes float64, runs []*queue.Task) float64 {
-	f, _ := Backoff(runs)
+func BackedOff(minutes float64, runs, batches []*queue.Task) float64 {
+	f, _ := Backoff(runs, batches)
 	return min(minutes*float64(f), max(maxBackoff.Minutes(), minutes))
 }
 

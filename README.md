@@ -70,6 +70,7 @@ machinefriends submit --input ~/Pictures/to-sort \
 machinefriends queue                                           # what's waiting, running and done
 machinefriends apply <id>                                      # take a finished change (uncommitted)
 machinefriends inbox                                           # what's waiting for you: questions, reviews, failures
+machinefriends summary                                         # the last 24 hours: what each chore got done, what is stuck
 
 machinefriends chore add ~/code/my-chores/folder-labels        # recurring work (see docs/chores.md)
 machinefriends usage --since 7d                                # how busy it kept the Mac

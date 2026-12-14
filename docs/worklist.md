@@ -145,7 +145,10 @@ with it:
 - **Blocked**: tasks no model can do as things stand (`retry` or `cancel`);
 - **Failing**: recurring work (a standing order, a chore, another program's
   source) whose latest run failed, one line each with the number of failures
-  in a row; and one-off tasks that failed in the last three days;
+  in a row (a chore's own runs and the batches it submits each get a line,
+  so a chore that runs fine while its batches fail shows as failing);
+  models that keep failing (below); and one-off tasks that failed in the
+  last three days;
 - **Decided without you**: tasks that went ahead without asking, with the
   question (`answer` runs one again with your answer), and chore tasks
   cancelled so their chore could carry on (`retry`), from the last week;
@@ -156,6 +159,15 @@ with it:
 lands in the inbox, the worker shows one macOS notification (from Script
 Editor, the first time macOS may ask to allow it); `"worker":
 {"no_notifications": true}` in `config.json` turns that off.
+
+### The daily summary
+
+Once a day (08:00; `"worker": {"summary_at": "07:30"}` changes it, `"off"`
+turns it off) one notification says what the last 24 hours brought: for
+each standing order, how much of its backlog got done, or "nothing done"
+and how many of its batches failed; models that keep failing; and how many
+things wait for you. What's wrong comes first. `machinefriends summary`
+shows the same, one line per order.
 
 ### Getting the result back (for people, scripts and agents)
 
@@ -310,9 +322,12 @@ and adjust `bedrock.prices`.
 add them to `models` (e.g. `bedrock:eu.anthropic.claude-sonnet-4-6`, strength
 5); their estimated prices are already in `bedrock.prices`.
 
-A model that can't be used (no access, not installed in Ollama) is marked
+A model that can't be used (no access, not installed in Ollama, or Ollama
+can't load it, e.g. after an update dropped its architecture) is marked
 **unavailable** for 30 minutes and the worker uses the next one, so a broken
-model never burns a task's attempts.
+model never burns a task's attempts. One that fails again soon after is
+benched twice as long each time, up to a day, and is listed in the inbox
+and the daily summary until it works again or you remove it.
 
 **Budget**: `bedrock.daily_budget_usd` (default $2). Before every cloud call
 the worst case (whole prompt + longest allowed reply) is checked against what
@@ -525,9 +540,12 @@ Work shouldn't stop because nobody is there to answer:
   tick sees the batch cancelled and moves on.
 - **Failing or stuck orders.** A standing order whose runs keep failing, or
   make no progress (the same work left as the run before, or a report with
-  `"progress": false`), waits twice as long after each such run, up to 6
-  hours; a run that goes well resets it. `status` shows the longer interval
-  (`10 min → 1h20m`) and why.
+  `"progress": false`), or whose submitted batches fail two or more times
+  in a row, waits twice as long after each, up to 6 hours, and doesn't
+  chain straight into its next run; one that goes well resets it. `status`
+  shows the longer interval (`10 min → 1h20m`) and why, each order's
+  batches done and failed in the last 24 hours, and "no change since ..."
+  when its backlog hasn't moved for two hours or more.
 
 What happened while you were away is in `machinefriends inbox`, under
 "Decided without you".
@@ -580,7 +598,8 @@ show in the queue). The contract is in [clients.md](clients.md).
   queue/<id>.json    one file per task
   tasks/<id>/        log.txt (everything the model did), conversation.json (paused), worktree/
   spend.jsonl        every cloud call: model, tokens, cost
-  health.json        models on cooldown and why
+  health.json        models on cooldown and why (and how long they've been failing)
+  summary.json       when the last daily summary went out
   worker.json        the worker's heartbeat, machine state and budget (read by the TUI)
   capabilities.json  what this installation offers other programs (docs/clients.md)
   worker.log         the worker's decisions

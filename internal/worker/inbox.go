@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/queue"
 )
 
@@ -46,8 +47,9 @@ const (
 	inboxAppliedFor = 7 * 24 * time.Hour // auto-applied changes shown this long
 )
 
-// Inbox works out the inbox from the tasks.
-func Inbox(tasks []*queue.Task, now time.Time) []InboxItem {
+// Inbox works out the inbox from the tasks, and the models that keep
+// failing (BrokenModels).
+func Inbox(tasks []*queue.Task, now time.Time, broken ...BrokenModel) []InboxItem {
 	var items []InboxItem
 	add := func(kind string, t *queue.Task, detail, action string) {
 		items = append(items, InboxItem{Kind: kind, Task: t, ID: t.ID, Title: t.Title, Detail: detail,
@@ -97,14 +99,19 @@ func Inbox(tasks []*queue.Task, now time.Time) []InboxItem {
 			}
 			continue
 		}
+		// A standing order's own runs and the batches they submit are
+		// judged apart: a chore that runs fine while every batch it submits
+		// fails is failing.
+		key := source(t)
 		switch t.Status {
-		case queue.StatusDone, queue.StatusFailed:
-			bySource[t.Source] = append(bySource[t.Source], t)
+		case queue.StatusDone, queue.StatusFailed, queue.StatusReview:
+			bySource[key] = append(bySource[key], t)
 		}
 	}
 	// Recurring work (standing orders, chores, other programs) is failing
 	// when its latest finished task failed; one line per source.
-	for source, ts := range bySource {
+	for key, ts := range bySource {
+		source, batches := strings.CutSuffix(key, batchesSuffix)
 		sort.Slice(ts, func(a, b int) bool { return ts[a].Updated.After(ts[b].Updated) })
 		n := 0
 		for n < len(ts) && ts[n].Status == queue.StatusFailed {
@@ -123,10 +130,21 @@ func Inbox(tasks []*queue.Task, now time.Time) []InboxItem {
 				detail += " (" + p.Note + ")"
 			}
 		}
-		items = append(items, InboxItem{Kind: InboxFailing, Task: last, ID: last.ID, Title: source,
+		title := source
+		if batches {
+			title = strings.TrimPrefix(source, "standing:") + " batches"
+		}
+		items = append(items, InboxItem{Kind: InboxFailing, Task: last, ID: last.ID, Title: title,
 			Detail: detail,
 			Action: fmt.Sprintf("machinefriends show %s --log", last.ID), Count: n, Since: ts[n-1].Updated,
-			Key: InboxFailing + ":" + source})
+			Key: InboxFailing + ":" + key})
+	}
+	for _, m := range broken {
+		items = append(items, InboxItem{Kind: InboxFailing, ID: "model", Title: "model " + m.Name,
+			Detail: fmt.Sprintf("can't be used: failed %s since %s, benched until %s; work goes to other models meanwhile: %s",
+				times(m.Count), m.Since.Format("Jan 2 15:04"), m.Until.Format("Jan 2 15:04"), m.Reason),
+			Action: "fix the model (e.g. ollama pull it again), or remove it from " + config.Path(),
+			Count:  m.Count, Since: m.Since, Key: InboxFailing + ":model:" + m.Name})
 	}
 	order := map[string]int{InboxQuestion: 0, InboxReview: 1, InboxBlocked: 2, InboxFailing: 3, InboxDecided: 4, InboxApplied: 5}
 	sort.SliceStable(items, func(a, b int) bool {
@@ -138,11 +156,22 @@ func Inbox(tasks []*queue.Task, now time.Time) []InboxItem {
 	return items
 }
 
+const batchesSuffix = "\x00batches"
+
+// source is the key a recurring task's history is kept under: its source,
+// and for work a standing order submitted, a separate one for the batches.
+func source(t *queue.Task) string {
+	if strings.HasPrefix(t.Source, "standing:") && t.Group != t.Source {
+		return t.Source + batchesSuffix
+	}
+	return t.Source
+}
+
 func times(n int) string {
 	if n == 1 {
 		return "once"
 	}
-	return fmt.Sprintf("%d times", n)
+	return commas(n) + " times"
 }
 
 // inboxWatch remembers what the person has been told about, so each new
@@ -226,7 +255,8 @@ func (w *Worker) tellInbox(off bool) {
 	if w.tasks == nil {
 		return
 	}
-	fresh := w.inbox.newItems(Inbox(w.tasks, time.Now()))
+	now := time.Now()
+	fresh := w.inbox.newItems(Inbox(w.tasks, now, BrokenModels(now)...))
 	if off || len(fresh) == 0 {
 		return
 	}

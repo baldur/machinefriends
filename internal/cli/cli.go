@@ -40,6 +40,7 @@ var Subcommands = map[string]func(args []string) error{
 	"discard":      Discard,
 	"inbox":        Inbox,
 	"revert":       Revert,
+	"summary":      SummaryCmd,
 	"status":       Status,
 	"spend":        Spend,
 	"usage":        UsageCmd,
@@ -97,6 +98,8 @@ const QueueHelp = `work queue:
   machinefriends inbox [--json]          what needs you (questions, reviews, blocked and failing
                                          work) and what auto-apply committed for you
   machinefriends revert ID               undo a change auto-apply committed (a new commit)
+  machinefriends summary                 the last 24 hours: what each standing order got done,
+                                         what is stuck (also a notification once a day)
   machinefriends status                  worker, machine, budget and queue at a glance
   machinefriends spend                   cloud spending
   machinefriends usage [--since 24h]     how well the Mac was used: free time worked, GPU,
@@ -868,6 +871,47 @@ func UsageCmd(args []string) error {
 // how often they run, what is left of their goal, the machine time they
 // had in the last 24 hours and what the last run said; then the machine
 // time of other work.
+// batchCounts counts an order's batches finished since then: done (any
+// verdict) and failed.
+func batchCounts(batches []*queue.Task, since time.Time) (done, failed int) {
+	for _, t := range batches {
+		if t.Updated.Before(since) {
+			continue
+		}
+		switch t.Status {
+		case queue.StatusDone, queue.StatusReview:
+			done++
+		case queue.StatusFailed:
+			failed++
+		}
+	}
+	return done, failed
+}
+
+// unchangedSince is when an order's backlog last changed, if work is left:
+// the first of the latest runs in a row that reported the same remaining
+// work.
+func unchangedSince(runs []*queue.Task) (time.Time, bool) {
+	var rs []*queue.Task
+	for _, t := range runs {
+		if t.Backlog != nil {
+			rs = append(rs, t)
+		}
+	}
+	sort.Slice(rs, func(i, j int) bool { return rs[i].Updated.After(rs[j].Updated) })
+	if len(rs) < 2 || rs[0].Backlog.Remaining == 0 {
+		return time.Time{}, false
+	}
+	since, n := rs[0].Updated, 0
+	for _, t := range rs {
+		if t.Backlog.Remaining != rs[0].Backlog.Remaining {
+			break
+		}
+		since, n = t.Updated, n+1
+	}
+	return since, n >= 2
+}
+
 func standingText(cfg config.Config, tasks []*queue.Task, now time.Time, width int) string {
 	used := worker.MachineTime(cfg, tasks, now.Add(-24*time.Hour), now)
 	var total time.Duration
@@ -896,12 +940,8 @@ func standingText(cfg config.Config, tasks []*queue.Task, now time.Time, width i
 		mine := used[group]
 		delete(used, group) // what's left is other work
 		var last, backlog *queue.Task
-		var runs []*queue.Task
-		for _, t := range tasks {
-			if t.Group != group || !t.Finished() {
-				continue
-			}
-			runs = append(runs, t)
+		runs, batches := worker.OrderTasks(tasks, group)
+		for _, t := range runs {
 			if last == nil || t.Updated.After(last.Updated) {
 				last = t
 			}
@@ -927,12 +967,31 @@ func standingText(cfg config.Config, tasks []*queue.Task, now time.Time, width i
 				said = last.Note
 			}
 		}
+		// How it is really going: its batches, and whether the backlog moves.
+		var progress []string
+		if done, failed := batchCounts(batches, now.Add(-24*time.Hour)); done+failed > 0 {
+			p := fmt.Sprintf("24 h: %s done, %s failed", plural(done, "batch", "batches"), num(failed))
+			if failed > done {
+				p = ui.ColorRed + p + ui.ColorReset
+			}
+			progress = append(progress, p)
+		}
+		if since, ok := unchangedSince(runs); ok && now.Sub(since) >= 2*time.Hour {
+			progress = append(progress, ui.ColorRed+"no change since "+When(since)+ui.ColorReset)
+		}
+		if worker.FailedInARow(batches) >= 2 {
+			glyph = Glyph(queue.StatusFailed)
+		}
+		if said != "" {
+			progress = append(progress, said)
+		}
+		said = strings.Join(progress, " · ")
 		if o.Problem != "" {
 			glyph, said = Glyph(queue.StatusBlocked), ui.ColorRed+"can't run: "+o.Problem+ui.ColorReset
 		}
 		every := orderEvery(o)
-		if f, why := worker.Backoff(runs); f > 1 && o.Enabled && o.At == "" {
-			every += " → " + dur(time.Duration(worker.BackedOff(o.IntervalMinutes, runs)*float64(time.Minute)))
+		if f, why := worker.Backoff(runs, batches); f > 1 && o.Enabled && o.At == "" {
+			every += " → " + dur(time.Duration(worker.BackedOff(o.IntervalMinutes, runs, batches)*float64(time.Minute)))
 			said = why + "; waiting longer · " + said
 		}
 		line := fmt.Sprintf("  %s %-*s  %-*s  %-6s  %-24s  %-9s  ", glyph, nameW, ui.TruncRunes(o.Name, nameW), everyW, every, when,

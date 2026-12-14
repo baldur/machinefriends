@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/testkit"
 	"github.com/baldur/machinefriends/internal/ui"
+	"github.com/baldur/machinefriends/internal/worker"
 )
 
 func TestRoleSettings(t *testing.T) {
@@ -227,6 +229,65 @@ func TestStandingTextShowsGoalsAndShares(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
+	}
+}
+
+// The S3 chore of Dec 2026: its ticks went fine for five days while every
+// batch they submitted failed (a model Ollama no longer loaded), and the
+// status said ✓ 24%. Status, the inbox and the summary must all say so.
+func TestAChoreThatGetsNowhereLooksLikeIt(t *testing.T) {
+	cfg := testkit.Home(t)
+	now := time.Now()
+	cfg.Standing = []config.StandingOrder{{Name: "s3", Project: "/x", IntervalMinutes: 60, Enabled: true},
+		{Name: "mail", Project: "/y", IntervalMinutes: 30, Enabled: true}}
+	var tasks []*queue.Task
+	for i := 0; i < 50; i++ { // a tick and its failed batch every couple of hours, for four days
+		at := now.Add(-time.Duration(i*2) * time.Hour)
+		tasks = append(tasks,
+			&queue.Task{ID: fmt.Sprintf("tick-%d", i), Group: "standing:s3", Source: "standing:s3", Status: queue.StatusDone, Created: at, Updated: at,
+				Result: "batch did not work (failed); it will be tried again", Next: fmt.Sprintf("b-%d", i),
+				Backlog: &queue.Backlog{Remaining: 14713, Done: 4700, Unit: "items"}},
+			&queue.Task{ID: fmt.Sprintf("b-%d", i), Source: "standing:s3", Kind: queue.KindData, Status: queue.StatusFailed, Created: at, Updated: at,
+				Note: "ollama: Failed to load mmproj model"})
+	}
+	tasks = append(tasks,
+		&queue.Task{Group: "standing:mail", Source: "standing:mail", Status: queue.StatusDone, Created: now.Add(-30 * time.Hour), Updated: now.Add(-30 * time.Hour),
+			Backlog: &queue.Backlog{Remaining: 23000, Done: 18000, Unit: "emails"}},
+		&queue.Task{Group: "standing:mail", Source: "standing:mail", Status: queue.StatusDone, Created: now.Add(-time.Hour), Updated: now.Add(-time.Hour),
+			Backlog: &queue.Backlog{Remaining: 21800, Done: 19200, Unit: "emails"}},
+		&queue.Task{Source: "standing:mail", Kind: queue.KindData, Status: queue.StatusDone, Created: now.Add(-time.Hour), Updated: now.Add(-time.Hour)})
+
+	got := ui.StripANSI(standingText(cfg, tasks, now, 220))
+	for _, want := range []string{"✗ s3", "24 h: 0 batches done, 13 failed", "no change since", "batches in a row failed; waiting longer", "60 min → 6h"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("status: missing %q in:\n%s", want, got)
+		}
+	}
+
+	items := worker.Inbox(tasks, now)
+	found := false
+	for _, it := range items {
+		if it.Kind == worker.InboxFailing && it.Title == "s3 batches" && it.Count == 50 {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("inbox: the failing batches are listed although the ticks went fine: %+v", items)
+	}
+
+	sum := worker.DaySummary(cfg, tasks, now, nil)
+	note := sum.Notification()
+	for _, want := range []string{"s3: nothing done, 13 batches failed", "mail: 1,200 emails done (now 46%)", "machinefriends summary"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("summary: missing %q in %q", want, note)
+		}
+	}
+	if strings.Index(note, "s3:") > strings.Index(note, "mail:") {
+		t.Error("what's wrong comes first")
+	}
+	text := ui.StripANSI(SummaryText(sum))
+	if !strings.Contains(text, "✗ s3: nothing done, 13 batches failed; 14,713 items left") || !strings.Contains(text, "✓ mail") {
+		t.Errorf("summary text:\n%s", text)
 	}
 }
 

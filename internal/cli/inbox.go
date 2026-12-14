@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/ui"
 	"github.com/baldur/machinefriends/internal/worker"
@@ -29,7 +30,7 @@ func Inbox(args []string) error {
 	if err != nil {
 		return err
 	}
-	items := worker.Inbox(tasks, time.Now())
+	items := worker.Inbox(tasks, time.Now(), worker.BrokenModels(time.Now())...)
 	if asJSON {
 		if items == nil {
 			items = []worker.InboxItem{}
@@ -141,7 +142,7 @@ func wrap(text string, width, max int) []string {
 // inboxLine is the inbox in one line, for status.
 func inboxLine(tasks []*queue.Task) string {
 	n := 0
-	for _, it := range worker.Inbox(tasks, time.Now()) {
+	for _, it := range worker.Inbox(tasks, time.Now(), worker.BrokenModels(time.Now())...) {
 		if it.Waiting() {
 			n++
 		}
@@ -172,4 +173,42 @@ func Revert(args []string) error {
 	})
 	ui.Say("reverted %s in %s with commit %s\n", t.ID, t.Project, short(sha))
 	return nil
+}
+
+// SummaryCmd shows the last 24 hours: what each standing order got done,
+// what is stuck, what waits for you (the daily notification, in full).
+func SummaryCmd(args []string) error {
+	if len(args) > 0 {
+		return errors.New("usage: machinefriends summary")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	tasks, err := queue.List()
+	if err != nil {
+		return err
+	}
+	ui.Say("%s", SummaryText(worker.DaySummary(cfg, tasks, time.Now(), worker.BrokenModels(time.Now()))))
+	return nil
+}
+
+// SummaryText is the summary as shown by `machinefriends summary`.
+func SummaryText(s worker.Summary) string {
+	var b strings.Builder
+	b.WriteString(heading("Last 24 hours", 0, ""))
+	for _, l := range s.Lines() {
+		color := ""
+		switch {
+		case strings.HasPrefix(l, "✗"):
+			color = ui.ColorRed
+		case strings.HasPrefix(l, "?"):
+			color = ui.ColorYellow
+		}
+		if mark, rest, ok := strings.Cut(l, " "); ok && color != "" {
+			l = color + mark + ui.ColorReset + " " + rest
+		}
+		b.WriteString("  " + l + "\n")
+	}
+	return b.String()
 }

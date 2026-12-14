@@ -142,6 +142,10 @@ type Config struct {
 		// this long for an answer, or been blocked, is cancelled so the
 		// order carries on. 0 means 6; negative turns it off.
 		UnblockHours float64 `json:"unblock_hours,omitempty"`
+		// SummaryAt is when the daily summary notification is sent ("08:00"
+		// by default; "off" turns it off): what each standing order got done
+		// in the last 24 hours and what is stuck.
+		SummaryAt string `json:"summary_at,omitempty"`
 	} `json:"worker"`
 	// Roles: sampling options per pipeline stage (understand, confirm,
 	// execute, evaluate), optionally per task kind as "execute:chat".
@@ -420,6 +424,21 @@ func (c Config) UnblockAfter() time.Duration {
 	default:
 		return time.Duration(h * float64(time.Hour))
 	}
+}
+
+// SummaryTime is today's time for the daily summary, or false when it is
+// turned off.
+func (c Config) SummaryTime(now time.Time) (time.Time, bool) {
+	at := c.Worker.SummaryAt
+	if at == "off" {
+		return time.Time{}, false
+	}
+	t, err := time.ParseInLocation("15:04", at, now.Location())
+	if err != nil {
+		t, _ = time.ParseInLocation("15:04", "08:00", now.Location())
+	}
+	y, m, d := now.Date()
+	return time.Date(y, m, d, t.Hour(), t.Minute(), 0, 0, now.Location()), true
 }
 
 func (c Config) MaxStrength() int {
