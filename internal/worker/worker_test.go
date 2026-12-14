@@ -572,14 +572,25 @@ func TestFairShareWithinAPriority(t *testing.T) {
 	mine := &queue.Task{ID: "m", Project: "/p", Priority: 0, Created: now}
 	fresh := &queue.Task{ID: "s", Source: "standing:s3", Priority: -5, Created: now}
 	w := []*queue.Task{night, mail, mine, fresh}
-	orderWaiting(w, used, nil)
+	orderWaiting(w, used, nil, now)
 	if got := w[0].ID + w[1].ID + w[2].ID + w[3].ID; got != "msgn" {
 		t.Errorf("priority first, then the source with the least machine time: %s", got)
 	}
 	w = []*queue.Task{night, mail}
-	orderWaiting(w, used, map[string]float64{"standing:nightly": 20})
+	orderWaiting(w, used, map[string]float64{"standing:nightly": 20}, now)
 	if w[0].ID != "n" {
 		t.Error("a larger share earns more of the time")
+	}
+
+	// Lower priority waits behind busy work, but not for ever.
+	old := &queue.Task{ID: "o", Source: "standing:nightshift", Priority: -10, Created: now.Add(-20 * time.Hour)}
+	older := &queue.Task{ID: "O", Source: "standing:sweep", Priority: -10, Created: now.Add(-30 * time.Hour)}
+	paused := &queue.Task{ID: "p", Priority: -10, Created: now.Add(-30 * time.Hour),
+		Attempts: []queue.Attempt{{Ended: now.Add(-time.Hour), Outcome: "paused"}}}
+	w = []*queue.Task{mine, paused, mail, old, older}
+	orderWaiting(w, used, nil, now)
+	if got := w[0].ID + w[1].ID + w[2].ID + w[3].ID + w[4].ID; got != "Oomgp" {
+		t.Errorf("tasks waiting over %v go first, oldest first; a task paused an hour ago hasn't waited that long: %s", starveAfter, got)
 	}
 }
 

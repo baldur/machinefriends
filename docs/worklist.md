@@ -478,7 +478,11 @@ used the least machine time in the last 24 hours goes next, divided by its
 `share` (default 1; `"share": 2` gets twice the time). So a 50-minute
 run counts as 50 minutes, a chore that queues lots of small tasks
 can't crowd out the rest, and nothing waits forever behind one busy source.
-`status` lists each source's machine time over the last day.
+Priority decides who goes first, not who never goes: a task that has waited
+more than 6 hours for its turn goes ahead of everything that hasn't (oldest
+first), so a busy higher-priority chore can't keep lower-priority work
+waiting for weeks. `status` lists each source's machine time over the last
+day.
 
 ## Data tasks: files, images and per-item results
 

@@ -332,7 +332,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 		waiting = append(waiting, t)
 	}
 	now := time.Now()
-	orderWaiting(waiting, MachineTime(cfg, tasks, now.Add(-24*time.Hour), now), shares(cfg))
+	orderWaiting(waiting, MachineTime(cfg, tasks, now.Add(-24*time.Hour), now), shares(cfg), now)
 
 	local, cloud := 0, 0
 	for _, rt := range w.Running {
@@ -692,10 +692,28 @@ func shares(cfg config.Config) map[string]float64 {
 	return out
 }
 
-// orderWaiting sorts the queue: higher priority first; within a priority,
-// the source that has had the least machine time lately (divided by its
-// share) goes next, so no one kind of work takes over; then oldest first.
-func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share map[string]float64) {
+// starveAfter is how long a task may wait for its turn before it goes ahead
+// of higher-priority work: priority decides who goes first, not who never
+// goes (a chore that always has its next batch queued would otherwise keep
+// lower-priority work waiting for weeks).
+const starveAfter = 6 * time.Hour
+
+// waitedSince is when a task last started waiting for a turn: when it was
+// queued, or when its last attempt ended (e.g. paused).
+func waitedSince(t *queue.Task) time.Time {
+	since := t.Created
+	if a := t.LastAttempt(); a != nil && a.Ended.After(since) {
+		since = a.Ended
+	}
+	return since
+}
+
+// orderWaiting sorts the queue: tasks that have waited longer than
+// starveAfter first (oldest first), then higher priority first; within a
+// priority, the source that has had the least machine time lately (divided
+// by its share) goes next, so no one kind of work takes over; then oldest
+// first.
+func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share map[string]float64, now time.Time) {
 	load := func(t *queue.Task) float64 {
 		s := queue.SourceOf(t)
 		w := share[s]
@@ -704,8 +722,14 @@ func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share ma
 		}
 		return used[s].Seconds() / w
 	}
+	starved := func(t *queue.Task) bool { return now.Sub(waitedSince(t)) >= starveAfter }
 	sort.SliceStable(waiting, func(i, j int) bool {
 		a, b := waiting[i], waiting[j]
+		if sa, sb := starved(a), starved(b); sa != sb {
+			return sa
+		} else if sa {
+			return waitedSince(a).Before(waitedSince(b))
+		}
 		if a.Priority != b.Priority {
 			return a.Priority > b.Priority
 		}
