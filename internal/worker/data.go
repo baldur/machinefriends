@@ -87,6 +87,7 @@ func loadImage(t *queue.Task, rel string) (string, error) {
 		os.MkdirAll(filepath.Dir(cache), 0755)
 		if _, lookErr := exec.LookPath("sips"); lookErr == nil {
 			exec.Command("sips", "-s", "format", "jpeg", "-Z", strconv.Itoa(imageMaxSide), src, "--out", cache).Run()
+			padToAspect(cache)
 		}
 	}
 	path := cache
@@ -98,6 +99,50 @@ func loadImage(t *queue.Task, rel string) (string, error) {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(data), nil
+}
+
+// maxRefusedInARow: a data task fails when the model refuses this many
+// items in a row; fewer are recorded as those items' errors.
+const maxRefusedInARow = 3
+
+// maxAspect is the most one side of an image sent to a model may exceed the
+// other by. Models refuse extreme shapes (a 1-pixel spacer, a banner strip:
+// Ollama's qwen models stop at 200:1), and one refused image would fail a
+// whole batch; a narrower margin keeps every model happy.
+const maxAspect = 20
+
+// padToAspect pads a long, thin image with white so that neither side is
+// more than maxAspect times the other.
+func padToAspect(path string) {
+	out, err := exec.Command("sips", "-g", "pixelWidth", "-g", "pixelHeight", path).Output()
+	if err != nil {
+		return
+	}
+	var w, h int
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 {
+			switch f[0] {
+			case "pixelWidth:":
+				w, _ = strconv.Atoi(f[1])
+			case "pixelHeight:":
+				h, _ = strconv.Atoi(f[1])
+			}
+		}
+	}
+	if w <= 0 || h <= 0 {
+		return
+	}
+	nw, nh := w, h
+	switch {
+	case w > h*maxAspect:
+		nh = (w + maxAspect - 1) / maxAspect
+	case h > w*maxAspect:
+		nw = (h + maxAspect - 1) / maxAspect
+	default:
+		return
+	}
+	exec.Command("sips", "-p", strconv.Itoa(nh), strconv.Itoa(nw), "--padColor", "FFFFFF", path, "--out", path).Run()
 }
 
 func readText(t *queue.Task, rel string, limit int) string {
@@ -274,7 +319,7 @@ func runDataTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, opts
 	items := queue.InputFiles(t.ID)
 	checks := readChecks(t.ID)
 	ui.Current.SlotBegin(a.Name, fmt.Sprintf("execute · %s · %d items", spec.Name, len(items)), t.Prompt)
-	errorsN := 0
+	errorsN, refusedInARow := 0, 0
 	for i, item := range items {
 		if _, ok := done[item]; ok {
 			continue
@@ -297,8 +342,18 @@ func runDataTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, opts
 		for try := 0; try < 2; try++ {
 			reply, err := a.Call(ctx, msgs, nil, false)
 			if err != nil {
-				return plain(errorOutcome(ctx, err))
+				out, sum := errorOutcome(ctx, err)
+				// The model refused this item (e.g. an image it can't take):
+				// that item gets an error, the batch carries on. Several in a
+				// row is the model or the server, not the items.
+				if out != "failed" || refusedInARow+1 >= maxRefusedInARow {
+					return plain(out, sum)
+				}
+				refusedInARow++
+				problem = "the model refused this item: " + ui.TruncRunes(sum, 200)
+				break
 			}
+			refusedInARow = 0
 			if fields, problem = checkItem(reply.Content, t.Contract.Fields); problem == "" {
 				break
 			}

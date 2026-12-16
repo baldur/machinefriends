@@ -66,7 +66,7 @@ func UseCapture(t *testing.T) *Capture {
 }
 
 // FakeOllama serves scripted assistant messages per model (or an echo of
-// the model name), a fixed /api/show answer, and records chat requests.
+// the model name; a message with Role "error" is answered with HTTP 400), a fixed /api/show answer, and records chat requests.
 type FakeOllama struct {
 	mu       sync.Mutex
 	replies  map[string][]llm.Message
@@ -92,6 +92,11 @@ func (f *FakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply, f.replies[model] = q[0], q[1:]
 	}
 	f.mu.Unlock()
+	if reply.Role == "error" { // a scripted refusal, as Ollama sends it
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]any{"error": reply.Content})
+		return
+	}
 	json.NewEncoder(w).Encode(map[string]any{"message": reply, "done": true,
 		"prompt_eval_count": 100, "eval_count": 10, "eval_duration": int64(time.Second / 2)})
 }

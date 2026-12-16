@@ -501,9 +501,13 @@ snapshot. The understand stage decides how the work is done:
 
 - **per item**: one result per input file, with named fields (fixed by
   `--schema`: `a|b|c` for a fixed set of values, `number`, or a description).
-  Images are converted (HEIC too) and scaled to 1024 px, then sent to a
-  vision model; text files are sent as text. Each reply is checked against
-  the fields and asked again once if it doesn't fit. Results go to
+  Images are converted (HEIC too) and scaled to 1024 px, and long, thin
+  ones (a banner strip, a spacer) are padded to at most 20:1, which every
+  model takes; then they go to a vision model; text files are sent as text.
+  Each reply is checked against the fields and asked again once if it
+  doesn't fit. An item the model refuses gets an error and the rest carry
+  on; three refusals in a row fail the attempt (that's the model, not the
+  items). Results go to
   `out/results.jsonl` and `out/results.csv` in the task's folder, and the
   summary counts the values ("animal: cat 80, dog 40, none 92").
 - **whole**: one result from all the inputs together, in `out/result.md`.

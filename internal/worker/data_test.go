@@ -1,9 +1,13 @@
 package worker
 
 import (
+	"bytes"
 	"encoding/csv"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -255,5 +259,60 @@ func TestADataTaskGoesAheadInsteadOfAsking(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(got.Evidence, " "), "went ahead without asking") {
 		t.Errorf("the evidence says so: %v", got.Evidence)
+	}
+}
+
+func TestAnItemTheModelRefusesDoesntFailTheBatch(t *testing.T) {
+	refuse := llm.Message{Role: "error", Content: "image aspect ratio 256 exceeds 200"}
+	got, _ := runData(t, &queue.Task{Prompt: "classify the sentiment of each review", Rigor: "quick",
+		Schema: map[string]string{"sentiment": "positive|negative|neutral"}}, reviews,
+		msg(`{"decision":"accept","confidence":0.9,"contract":{"goal":"label each review","mode":"whole"}}`),
+		msg(`{"sentiment": "positive"}`),
+		refuse,
+		msg(`{"sentiment": "neutral"}`),
+		msg(`{"items":[{"item":"a.txt","correct":true},{"item":"c.txt","correct":true}],"summary":"right"}`),
+	)
+	if got.Status == queue.StatusFailed {
+		t.Fatalf("one refused item failed the batch: %s", got.Note)
+	}
+	res := readResults(resultsPath(got.ID, 0))
+	if len(res) != 3 || res["a.txt"].Fields["sentiment"] != "positive" || res["c.txt"].Fields["sentiment"] != "neutral" {
+		t.Errorf("the other items are done: %+v", res)
+	}
+	if res["b.txt"].Error == "" {
+		t.Errorf("the refused item is marked: %+v", res["b.txt"])
+	}
+	log, _ := os.ReadFile(filepath.Join(queue.TaskDir(got.ID), "log.txt"))
+	if !strings.Contains(string(log), "the model refused this item: ollama: image aspect ratio 256 exceeds 200") {
+		t.Errorf("the log says why the item was refused:\n%s", log)
+	}
+}
+
+func TestAModelRefusingEveryItemFailsTheBatch(t *testing.T) {
+	refuse := llm.Message{Role: "error", Content: "something is wrong with the server"}
+	many := map[string][]byte{"a.txt": []byte("a"), "b.txt": []byte("b"), "c.txt": []byte("c"), "d.txt": []byte("d")}
+	got, _ := runData(t, &queue.Task{Prompt: "label each", Rigor: "quick", Schema: map[string]string{"x": "a|b"}}, many,
+		msg(`{"decision":"accept","confidence":0.9,"contract":{"goal":"label","mode":"whole"}}`),
+		refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse, refuse)
+	// the attempt fails (and is retried like any failed attempt)
+	if a := got.LastAttempt(); a == nil || a.Outcome != "failed" || !strings.Contains(got.Note, "server") {
+		t.Errorf("refusing item after item is the model's problem, not the items': %s %q", got.Status, got.Note)
+	}
+}
+
+func TestLongThinImagesArePaddedToAShapeModelsTake(t *testing.T) {
+	if _, err := exec.LookPath("sips"); err != nil {
+		t.Skip("needs macOS's sips")
+	}
+	dir := t.TempDir()
+	img := image.NewRGBA(image.Rect(0, 0, 1024, 4)) // 256:1, like a banner strip
+	var b bytes.Buffer
+	png.Encode(&b, img)
+	path := filepath.Join(dir, "strip.png")
+	os.WriteFile(path, b.Bytes(), 0644)
+	padToAspect(path)
+	out, _ := exec.Command("sips", "-g", "pixelWidth", "-g", "pixelHeight", path).Output()
+	if !strings.Contains(string(out), "pixelWidth: 1024") || !strings.Contains(string(out), "pixelHeight: 52") {
+		t.Errorf("padded to at most %d:1:\n%s", maxAspect, out)
 	}
 }
