@@ -350,18 +350,39 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   flags that run or write other things (`-exec`, `-toolexec`, `-vettool`, `-o`,
   `--output`, `-c`) are refused.
 - **Files**: the file tools only reach the task's worktree (not `.git` or the
-  tool's state).
+  tool's state). They run in the worker, outside the sandbox, so they go
+  through an `os.Root` on the worktree: a symlink a task made can't lead them
+  outside it, or to `.git` or `.mf` inside it. Symlinks between files inside
+  the worktree work; `search` skips symlinks.
 - **Sandbox**: a test command runs the project's code, which the model partly
   wrote, so a task's commands run under macOS's `sandbox-exec` (`"sandbox":
-  true`, the default). They may write only to the task's worktree, its git
-  metadata, temporary folders and build caches; they can't read SSH keys, AWS
-  or GitHub credentials, keychains, mail, messages, browser data or other
-  tasks (the folders above the worktree, such as `~/.machinefriends`, can be
-  stat'ed, which Node and pnpm need, but not listed or read); and they can't reach the network beyond this machine, unless the
-  project says `"network": true` in `.machinefriends.json` (e.g. to download
-  dependencies). MachineFriends' own work (model calls, git commits) runs
-  outside the sandbox. Command tasks (standing orders and chores) are not
-  sandboxed: they are commands you chose.
+  true`, the default). They may write only to the task's worktree, temporary
+  folders and build caches (not to the repository's `.git`, the worktree's
+  git metadata included: `git status` and `git diff` still work); they can't
+  read SSH keys, AWS or GitHub credentials, keychains, mail, messages,
+  browser data or other tasks (the folders above the worktree, such as
+  `~/.machinefriends`, can be stat'ed, which Node and pnpm need, but not
+  listed or read); they get only a short list of environment variables
+  (`PATH`, `HOME`, `LANG`/`LC_*`, Go's settings, toolchain locations such as
+  `JAVA_HOME`, `MF_SOURCE`, `MF_PRIORITY`; a project adds others by name with
+  `pass_env`), so tokens and cloud keys in the worker's environment don't
+  reach them; and they can't reach the network beyond this machine, nor
+  local services on Unix sockets (Docker, SSH agents), unless the project
+  says `"network": true` in `.machinefriends.json` (e.g. to download
+  dependencies). Even then, some ports stay closed on every host:
+  Ollama's (its API can download and upload models, a way to the internet
+  without network access; also the port in `OLLAMA_HOST`), the config's
+  `sandbox_deny_ports` and the project's `deny_ports` (e.g. a development
+  database). Other ports on this machine, such as a test's own server, stay
+  reachable. If `sandbox-exec` can't be used, a code task is **blocked**
+  before anything runs (it shows in the inbox), never run unconfined; set
+  `"sandbox": false` in the config to run without one. MachineFriends' own
+  work (model calls, git commits) runs outside the sandbox. Its git never
+  trusts what a task can change: it names the repository and the worktree's
+  metadata folder explicitly (not through the worktree's `.git` file), runs
+  no hooks and no fsmonitor, and refuses to commit a nested repository.
+  Command tasks (standing orders and chores) are not sandboxed: they are
+  commands you chose.
 - **Data tasks** send their input files to the model that does the work: keep
   private files on this Mac with `--local-only`.
 - **Budget**: parallel cloud tasks check the budget independently, so a day can
@@ -380,6 +401,8 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   "setup_minutes": 10,
   "setup_writable": ["~/Library/pnpm"],
   "check_minutes": 5,
+  "pass_env": ["NODE_OPTIONS"],
+  "deny_ports": [5432],
   "auto_apply": {"min_confidence": 0.8, "branch": "main"},
   "apply": ["python3", "chore.py", "apply"]
 }
@@ -404,6 +427,10 @@ packages every project on the Mac installs. Name the folder itself; `~` or
 `check_minutes` limits the `test` check run before `<done>` counts (default
 2); raise it for a test suite that takes longer. Commands the model runs
 itself keep a 2-minute limit.
+
+`pass_env` names environment variables the task's sandboxed commands get on
+top of the short default list; `deny_ports` adds ports they may not connect
+to (see **Sandbox** above).
 
 `auto_apply` lets the worker commit accepted code changes by itself; see
 [Auto-apply](#auto-apply-changes-that-dont-need-you).

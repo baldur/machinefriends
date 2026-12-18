@@ -19,8 +19,10 @@ Packages, lowest first (a package only imports the ones above it):
   (Converse, budget, spend ledger), Message, Stats, model info
 - internal/ui: the UI interface, ui.Say, line-mode output, colours
 - internal/tools: the agent's file and command tools (read/write/edit/list/
-  search/exec), the unattended command allowlist (no shell), sandbox.go
-  (sandbox-exec profile for task commands), git helpers
+  search/exec, all through an os.Root on the working directory), the
+  unattended command allowlist (no shell), sandbox.go (sandbox-exec profile
+  for task commands, their environment), git helpers (Worktree: the
+  worker's own git in a task's worktree, which never trusts its .git file)
 - internal/agent: the agent loop used by queued tasks (system prompt, Run,
   tool-tag parser, native tool calls) and slot settings (/set)
 - internal/queue: tasks as files under flock, per-project .machinefriends.json
@@ -63,3 +65,7 @@ repository: chores live in their own projects and describe themselves.
 - Tests never call real models or AWS: use MF_HOME (testkit.Home) and the fake
   Ollama/Bedrock.
 - Print through ui.Say or ui.Current, never fmt.Print, so the TUI keeps working.
+- Anything the worker does in a task's worktree runs outside the sandbox on
+  files the task controls: use tools.Worktree for git (never RunGit) and an
+  os.Root for files, and add a test with a hostile worktree (escape_test.go,
+  symlink_test.go).

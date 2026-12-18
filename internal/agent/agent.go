@@ -92,8 +92,8 @@ func EnvironmentInfo() string {
 	cwd, _ := os.Getwd()
 	b.WriteString("ENVIRONMENT\n")
 	fmt.Fprintf(&b, "Directory: %s\nOS: %s/%s\nDate: %s\n", cwd, runtime.GOOS, runtime.GOARCH, time.Now().Format("2006-01-02"))
-	if out, err := exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD").Output(); err == nil {
-		fmt.Fprintf(&b, "Git branch: %s\n", strings.TrimSpace(string(out)))
+	if branch := tools.GitBranch(); branch != "" {
+		fmt.Fprintf(&b, "Git branch: %s\n", branch)
 	}
 	lines := strings.Split(tools.List(".").Output, "\n")
 	if len(lines) > 60 {

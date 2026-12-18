@@ -59,6 +59,60 @@ func ResolvePath(p string) (string, error) {
 	return rel, nil
 }
 
+// openPath resolves p (ResolvePath) and opens the working directory as an
+// os.Root, through which the file tools do all their reading and writing.
+// The tools run in the worker, outside the sandbox, and a task's code can
+// make symlinks: a root refuses any path that leads out of the working
+// directory, symlinks included, with no gap between check and use. A
+// symlink inside it that leads to .git, .mf or .agent is refused too.
+func openPath(p string) (*os.Root, string, error) {
+	rel, err := ResolvePath(p)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := checkReal(rel); err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return nil, "", err
+	}
+	return root, rel, nil
+}
+
+// checkReal follows rel's symlinks (as far as it exists) and refuses it if
+// it ends up outside the working directory or in its internal state.
+func checkReal(rel string) error {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	base, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return err
+	}
+	// The deepest part of the path that exists, then the rest as written.
+	existing, rest := filepath.Join(cwd, rel), ""
+	real, err := filepath.EvalSymlinks(existing)
+	for err != nil && existing != cwd {
+		rest = filepath.Join(filepath.Base(existing), rest)
+		existing = filepath.Dir(existing)
+		real, err = filepath.EvalSymlinks(existing)
+	}
+	if err != nil {
+		return err
+	}
+	r, err := filepath.Rel(base, filepath.Join(real, rest))
+	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%s leads outside the working directory (through a symlink)", rel)
+	}
+	first := strings.Split(r, string(filepath.Separator))[0]
+	if first == config.StateDir || first == ".agent" || first == ".git" {
+		return fmt.Errorf("%s leads to %s, which is off limits (internal state)", rel, first)
+	}
+	return nil
+}
+
 func isBinary(data []byte) bool {
 	return bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0
 }
@@ -66,18 +120,19 @@ func isBinary(data []byte) bool {
 // Read returns a file's content. With start/end (1-based, inclusive,
 // 0 = unset) it returns just that range, with line numbers.
 func Read(path string, start, end int) ToolResult {
-	rel, err := ResolvePath(path)
+	root, rel, err := openPath(path)
 	if err != nil {
 		return Fail("%v", err)
 	}
-	info, err := os.Stat(rel)
+	defer root.Close()
+	info, err := root.Stat(rel)
 	if err != nil {
 		return Fail("%v", err)
 	}
 	if info.IsDir() {
 		return Fail("%s is a directory; use list instead", rel)
 	}
-	data, err := os.ReadFile(rel)
+	data, err := root.ReadFile(rel)
 	if err != nil {
 		return Fail("%v", err)
 	}
@@ -124,20 +179,22 @@ func Read(path string, start, end int) ToolResult {
 }
 
 func Write(path, content string) ToolResult {
-	rel, err := ResolvePath(path)
+	root, rel, err := openPath(path)
 	if err != nil {
 		return Fail("%v", err)
 	}
-	old, existed := readIfExists(rel)
-	return commitFile(rel, old, existed, content)
+	defer root.Close()
+	old, existed := readIfExists(root, rel)
+	return commitFile(root, rel, old, existed, content)
 }
 
 func Edit(path, oldText, newText string) ToolResult {
-	rel, err := ResolvePath(path)
+	root, rel, err := openPath(path)
 	if err != nil {
 		return Fail("%v", err)
 	}
-	old, existed := readIfExists(rel)
+	defer root.Close()
+	old, existed := readIfExists(root, rel)
 	if !existed {
 		return Fail("%s does not exist; use write to create it", rel)
 	}
@@ -145,11 +202,11 @@ func Edit(path, oldText, newText string) ToolResult {
 	if err != nil {
 		return Fail("edit %s: %v", rel, err)
 	}
-	return commitFile(rel, old, true, updated)
+	return commitFile(root, rel, old, true, updated)
 }
 
-func readIfExists(rel string) (string, bool) {
-	data, err := os.ReadFile(rel)
+func readIfExists(root *os.Root, rel string) (string, bool) {
+	data, err := root.ReadFile(rel)
 	if err != nil {
 		return "", false
 	}
@@ -157,16 +214,16 @@ func readIfExists(rel string) (string, bool) {
 }
 
 // commitFile writes newContent to rel.
-func commitFile(rel, oldContent string, existed bool, newContent string) ToolResult {
+func commitFile(root *os.Root, rel, oldContent string, existed bool, newContent string) ToolResult {
 	if existed && oldContent == newContent {
 		return ToolResult{fmt.Sprintf("%s unchanged (new content is identical)", rel), true}
 	}
 	if dir := filepath.Dir(rel); dir != "." {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := root.MkdirAll(dir, 0755); err != nil {
 			return Fail("%v", err)
 		}
 	}
-	if err := os.WriteFile(rel, []byte(newContent), 0644); err != nil {
+	if err := root.WriteFile(rel, []byte(newContent), 0644); err != nil {
 		return Fail("%v", err)
 	}
 	verb := "updated"
@@ -280,11 +337,12 @@ func SkipDir(name string) bool {
 }
 
 func List(path string) ToolResult {
-	rel, err := ResolvePath(path)
+	root, rel, err := openPath(path)
 	if err != nil {
 		return Fail("%v", err)
 	}
-	entries, err := os.ReadDir(rel)
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(rel))
 	if err != nil {
 		return Fail("%v", err)
 	}
@@ -314,26 +372,32 @@ func Search(pattern, dir string) ToolResult {
 	if err != nil {
 		return Fail("bad regex: %v", err)
 	}
-	root, err := ResolvePath(dir)
+	r, start, err := openPath(dir)
 	if err != nil {
 		return Fail("%v", err)
 	}
+	defer r.Close()
+	fsys := r.FS()
+	start = filepath.ToSlash(start)
 	var matches []string
 	errStop := errors.New("stop")
-	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	fs.WalkDir(fsys, start, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if path != root && (SkipDir(d.Name()) || strings.HasPrefix(d.Name(), ".")) {
-				return filepath.SkipDir
+			if path != start && (SkipDir(d.Name()) || strings.HasPrefix(d.Name(), ".")) {
+				return fs.SkipDir
 			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 { // may lead to internal state; the file it points to is searched where it is
 			return nil
 		}
 		if info, err := d.Info(); err != nil || info.Size() > 1_000_000 {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		data, err := fs.ReadFile(fsys, path)
 		if err != nil || isBinary(data) {
 			return nil
 		}
@@ -391,9 +455,12 @@ func ExecArgv(ctx context.Context, argv []string) ToolResult {
 func runArgv(ctx context.Context, sb *Sandbox, argv []string, limit time.Duration) ToolResult {
 	tctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	argv = sb.wrap(argv)
+	argv, err := sb.wrap(argv)
+	if err != nil {
+		return Fail("%v", err)
+	}
 	c := exec.CommandContext(tctx, argv[0], argv[1:]...)
-	c.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat")
+	c.Env = append(sb.env(os.Environ()), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat")
 	SetProcessGroup(c)
 	c.WaitDelay = 3 * time.Second // don't hang on children that keep pipes open
 	out, err := c.CombinedOutput()

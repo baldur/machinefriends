@@ -415,6 +415,15 @@ type ProjectConfig struct {
 	// must not change packages every project on the Mac installs.
 	SetupWritable []string `json:"setup_writable,omitempty"`
 	CheckMinutes  float64  `json:"check_minutes,omitempty"` // limit for the test check, default 2
+	// PassEnv names environment variables the task's sandboxed commands get
+	// on top of the short default list (PATH, HOME, LANG, Go's and
+	// toolchains' settings...), e.g. ["NODE_OPTIONS"]. Everything else in the
+	// worker's environment (tokens, cloud keys) is left out.
+	PassEnv []string `json:"pass_env,omitempty"`
+	// DenyPorts are ports on this machine the task's commands may not
+	// connect to, on top of Ollama's and the config's sandbox_deny_ports,
+	// e.g. a development database.
+	DenyPorts []int `json:"deny_ports,omitempty"`
 	// AutoApply lets the worker commit a code task's change to the project
 	// without waiting for review, when the task is accepted, its checks
 	// passed and its confidence is high enough. It never pushes. Absent:

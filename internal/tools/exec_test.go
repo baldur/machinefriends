@@ -2,10 +2,14 @@ package tools
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -76,12 +80,15 @@ func TestSandboxLimitsWritesReadsAndNetwork(t *testing.T) {
 
 func TestTaskSandboxCoversSecrets(t *testing.T) {
 	home, _ := os.UserHomeDir()
-	s := TaskSandbox("/x/tasks/1/worktree", "/proj/.git/worktrees/worktree", "/x", false)
+	s := TaskSandbox("/x/tasks/1/worktree", "/x", false)
 	p := s.Profile()
-	for _, want := range []string{home + "/.ssh", home + "/.aws", "/x/tasks/1/worktree", "/proj/.git/worktrees/worktree"} {
+	for _, want := range []string{home + "/.ssh", home + "/.aws", "/x/tasks/1/worktree"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("profile should mention %s", want)
 		}
+	}
+	if strings.Contains(p, "worktrees") {
+		t.Error("no git metadata folder is writable: it tells the worker's git where the repository's config is")
 	}
 }
 
@@ -99,7 +106,7 @@ func TestATaskCanStatTheFoldersAboveItsWorktree(t *testing.T) {
 	os.MkdirAll(wt, 0755)
 	os.WriteFile(filepath.Join(mfHome, "config.json"), []byte(`{"secret":1}`), 0644)
 	os.WriteFile(filepath.Join(task, "task.json"), []byte(`{"secret":2}`), 0644)
-	Current = TaskSandbox(wt, "", mfHome, false)
+	Current = TaskSandbox(wt, mfHome, false)
 	defer func() { Current = nil }()
 	ctx := context.Background()
 	for _, dir := range []string{mfHome, filepath.Join(mfHome, "tasks"), task, wt} {
@@ -163,5 +170,111 @@ func TestACommandPastItsLimitIsKilled(t *testing.T) {
 	}
 	if time.Since(start) > 10*time.Second {
 		t.Error("it did not wait for the command")
+	}
+}
+
+// A task's commands can't reach the denied ports (Ollama's by default: its
+// API can pull and push models, a way out of "no network"). Other ports on
+// this machine, like a test's own server, still work.
+func TestSandboxDeniesListedPorts(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("needs sandbox-exec (and not already inside a sandbox)")
+	}
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ollama")) }))
+	defer denied.Close()
+	allowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("test server")) }))
+	defer allowed.Close()
+	port, _ := strconv.Atoi(denied.URL[strings.LastIndex(denied.URL, ":")+1:])
+	Current = &Sandbox{Writable: []string{t.TempDir(), "/dev"}, DenyPorts: []int{port}}
+	defer func() { Current = nil }()
+	ctx := context.Background()
+	if r := ExecArgv(ctx, []string{"curl", "-s", "-m", "5", denied.URL}); r.OK || strings.Contains(r.Output, "ollama") {
+		t.Errorf("a denied port must not be reachable: %s", r.Output)
+	}
+	if r := ExecArgv(ctx, []string{"curl", "-s", "-m", "5", allowed.URL}); !r.OK || !strings.Contains(r.Output, "test server") {
+		t.Errorf("other ports on this machine stay reachable: %s", r.Output)
+	}
+	Current.Network = true
+	if r := ExecArgv(ctx, []string{"curl", "-s", "-m", "5", denied.URL}); r.OK || strings.Contains(r.Output, "ollama") {
+		t.Errorf("a denied port stays denied when the project allows the network: %s", r.Output)
+	}
+}
+
+// Sandboxed commands get a short list of environment variables, not the
+// worker's tokens and keys; a project can pass more by name. Unsandboxed
+// commands (chores, the person's own) get everything.
+func TestSandboxedCommandsGetAMinimalEnvironment(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("needs sandbox-exec (and not already inside a sandbox)")
+	}
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fake-secret")
+	t.Setenv("MF_TEST_EXTRA", "extra")
+	t.Setenv("MF_SOURCE", "standing:x")
+	show := []string{"sh", "-c", `echo "[$AWS_SECRET_ACCESS_KEY][$MF_TEST_EXTRA][$MF_SOURCE][$HOME]"`}
+	Current = &Sandbox{Writable: []string{t.TempDir(), "/dev"}}
+	defer func() { Current = nil }()
+	r := ExecArgv(context.Background(), show)
+	if !r.OK || strings.Contains(r.Output, "fake-secret") || strings.Contains(r.Output, "extra") {
+		t.Errorf("a secret must not reach a sandboxed command: %s", r.Output)
+	}
+	if !strings.Contains(r.Output, "[standing:x]") || strings.Contains(r.Output, "[]\n") {
+		t.Errorf("the allowed variables (MF_SOURCE, HOME) are passed: %s", r.Output)
+	}
+	Current.PassEnv = []string{"MF_TEST_EXTRA"}
+	if r := ExecArgv(context.Background(), show); !strings.Contains(r.Output, "[extra]") {
+		t.Errorf("a project can pass a variable by name: %s", r.Output)
+	}
+	Current = nil
+	if r := ExecArgv(context.Background(), show); !strings.Contains(r.Output, "fake-secret") {
+		t.Errorf("unsandboxed commands get the whole environment: %s", r.Output)
+	}
+}
+
+// With a sandbox asked for and no sandbox-exec, a command is refused, not
+// run unconfined. Without a sandbox, it runs.
+func TestAMissingSandboxRefusesCommands(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no sandbox-exec anywhere
+	if SandboxState() != SandboxMissing {
+		t.Fatalf("without sandbox-exec the sandbox is missing, got %s", SandboxState())
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	Current = &Sandbox{Writable: []string{"/dev"}}
+	defer func() { Current = nil }()
+	if r := ExecArgv(context.Background(), []string{"/usr/bin/touch", marker}); r.OK || !strings.Contains(r.Output, "unconfined") {
+		t.Errorf("the command must be refused: %+v", r)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the command ran without its sandbox")
+	}
+	Current = nil
+	if r := ExecArgv(context.Background(), []string{"/usr/bin/touch", marker}); !r.OK {
+		t.Errorf("with the sandbox off, commands run: %+v", r)
+	}
+}
+
+// Without network, local services on Unix sockets (Docker, SSH agents)
+// stay out of reach too.
+func TestSandboxWithoutNetworkBlocksUnixSockets(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("needs sandbox-exec (and not already inside a sandbox)")
+	}
+	dir, _ := os.MkdirTemp("/tmp", "mfsock") // socket paths must be short
+	defer os.RemoveAll(dir)
+	l, err := net.Listen("unix", filepath.Join(dir, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("docker")) })}
+	go srv.Serve(l)
+	defer srv.Close()
+	argv := []string{"curl", "-s", "-m", "5", "--unix-socket", filepath.Join(dir, "s"), "http://x/"}
+	Current = &Sandbox{Writable: []string{t.TempDir(), "/dev"}}
+	defer func() { Current = nil }()
+	if r := ExecArgv(context.Background(), argv); r.OK || strings.Contains(r.Output, "docker") {
+		t.Errorf("a Unix socket must not be reachable without network: %s", r.Output)
+	}
+	Current.Network = true
+	if r := ExecArgv(context.Background(), argv); !strings.Contains(r.Output, "docker") {
+		t.Errorf("with network allowed, it is (as before): %s", r.Output)
 	}
 }

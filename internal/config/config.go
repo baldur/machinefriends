@@ -154,9 +154,13 @@ type Config struct {
 	// Sandbox runs a task's commands (tests, builds) under macOS's
 	// sandbox-exec: writes only to the task's worktree and caches, no keys or
 	// credentials, no network beyond this machine unless the project allows.
-	Sandbox   bool            `json:"sandbox"`
-	ExecAllow []string        `json:"exec_allow"` // extra command prefixes unattended tasks may run
-	Standing  []StandingOrder `json:"standing"`   // recurring work the worker queues by itself
+	Sandbox bool `json:"sandbox"`
+	// SandboxDenyPorts are ports sandboxed commands may not connect to, on
+	// this machine or elsewhere, on top of Ollama's (always), e.g. local
+	// services with data a task shouldn't see.
+	SandboxDenyPorts []int           `json:"sandbox_deny_ports,omitempty"`
+	ExecAllow        []string        `json:"exec_allow"` // extra command prefixes unattended tasks may run
+	Standing         []StandingOrder `json:"standing"`   // recurring work the worker queues by itself
 }
 
 // StandingOrder is recurring work: the worker queues a new task from it

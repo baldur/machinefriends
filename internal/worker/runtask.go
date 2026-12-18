@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -229,6 +230,9 @@ func applyOutcome(t *queue.Task, outcome, summary string, spec config.ModelSpec,
 		t.Status, t.Note = queue.StatusQueued, "paused: "+summary
 	case "cancelled":
 		t.Status = queue.StatusCancelled
+	case "blocked":
+		// Something only the person can fix; retrying wouldn't help.
+		t.Status, t.Note = queue.StatusBlocked, summary
 	case "budget":
 		// Don't try the cloud again today: the scheduler checks CloudAfter.
 		t.Status, t.Note = queue.StatusQueued, "cloud budget reached; local only until tomorrow"
@@ -439,15 +443,30 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 	if err := os.Chdir(wt); err != nil {
 		return plain("failed", err.Error())
 	}
-	startTip, _ := tools.RunGit(wt, "rev-parse", "HEAD")
+	w, err := tools.OpenWorktree(t.Project, wt)
+	if err != nil {
+		return plain("failed", err.Error())
+	}
+	startTip, _ := w.Git("rev-parse", "HEAD")
 	startTip = strings.TrimSpace(startTip)
 	pc := queue.LoadProjectConfig(t.Project)
-	if cfg.Sandbox && tools.SandboxAvailable() {
-		gitDir, _ := tools.RunGit(wt, "rev-parse", "--absolute-git-dir")
-		tools.Current = tools.TaskSandbox(wt, strings.TrimSpace(gitDir), config.Home(), pc.Network)
-		defer func() { tools.Current = nil }()
-		ui.Say("  commands run in a sandbox (writes only to the worktree, network %s)\n",
-			map[bool]string{true: "allowed by the project", false: "only to this machine"}[tools.Current.Network])
+	if cfg.Sandbox {
+		switch tools.SandboxState() {
+		case tools.SandboxMissing:
+			return plain("blocked", "the sandbox is on but sandbox-exec can't be used on this Mac, so the task's commands would run unconfined; "+
+				"nothing was run. Fix sandbox-exec, or set \"sandbox\": false in "+config.Path()+" to run tasks without one")
+		case tools.SandboxNested:
+			ui.Say("  already inside a sandbox: commands run confined by it, without a second one\n")
+		default:
+			sb := tools.TaskSandbox(wt, config.Home(), pc.Network)
+			sb.DenyWrite = []string{w.CommonDir} // even when the project is somewhere writable, like /tmp
+			sb.DenyPorts = sandboxDenyPorts(cfg, pc)
+			sb.PassEnv = pc.PassEnv
+			tools.Current = sb
+			defer func() { tools.Current = nil }()
+			ui.Say("  commands run in a sandbox (writes only to the worktree, network %s)\n",
+				map[bool]string{true: "allowed by the project", false: "only to this machine"}[tools.Current.Network])
+		}
 	}
 
 	if err := projectSetup(ctx, wt, pc); err != nil {
@@ -567,8 +586,15 @@ func projectSetup(ctx context.Context, wt string, pc queue.ProjectConfig) error 
 	if pc.Setup == "" {
 		return nil
 	}
-	marker := filepath.Join(wt, config.StateDir, "setup-done")
-	if _, err := os.Stat(marker); err == nil {
+	// The marker is in the worktree, which the task's code can change: go
+	// through a root, so a symlink can't make the worker write elsewhere.
+	root, err := os.OpenRoot(wt)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	marker := filepath.Join(config.StateDir, "setup-done")
+	if _, err := root.Stat(marker); err == nil {
 		return nil
 	}
 	extra, err := pc.SetupWritablePaths()
@@ -583,10 +609,10 @@ func projectSetup(ctx context.Context, wt string, pc queue.ProjectConfig) error 
 		ui.Say("%s\n", r.Output)
 		return fmt.Errorf("setup failed (%s): %s", pc.Setup, lastLines(r.Output, 5))
 	}
-	if err := os.MkdirAll(filepath.Dir(marker), 0755); err != nil {
+	if err := root.MkdirAll(config.StateDir, 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(marker, []byte(pc.Setup+"\n"), 0644)
+	return root.WriteFile(marker, []byte(pc.Setup+"\n"), 0644)
 }
 
 // lastLines keeps the end of a command's output, where errors usually are.
@@ -685,7 +711,7 @@ func PrepareWorktree(t *queue.Task) (string, error) {
 	} else if _, err := tools.RunGit(root, "worktree", "add", "-b", branch, wt, base); err != nil {
 		return "", err
 	}
-	baseCommit, _ := tools.RunGit(wt, "rev-parse", "HEAD")
+	baseCommit, _ := tools.RunGit(root, "rev-parse", branch)
 	_, err = queue.Update(t.ID, func(t *queue.Task) error {
 		t.Branch = branch
 		if t.Base == "" {
@@ -703,14 +729,18 @@ func PrepareWorktree(t *queue.Task) (string, error) {
 // resetWorktree throws away a failed attempt's changes, back to where this
 // attempt started (a re-run of a reviewed task keeps the reviewed commit).
 func resetWorktree(t *queue.Task, tip string) {
-	wt := queue.WorktreeDir(t.ID)
+	w, err := tools.OpenWorktree(t.Project, queue.WorktreeDir(t.ID))
+	if err != nil {
+		ui.Say("  can't reset the worktree: %v\n", err)
+		return
+	}
 	if tip == "" {
 		tip = t.Base
 	}
 	if tip != "" {
-		tools.RunGit(wt, "reset", "--hard", tip)
+		w.Git("reset", "--hard", tip)
 	}
-	tools.RunGit(wt, "clean", "-fdq", "-e", config.StateDir)
+	w.Git("clean", "-fdq", "-e", config.StateDir)
 }
 
 func RemoveWorktree(t *queue.Task) {
@@ -723,18 +753,62 @@ func RemoveWorktree(t *queue.Task) {
 	tools.RunGit(root, "worktree", "prune")
 }
 
+// sandboxDenyPorts are the ports a task's commands may not connect to:
+// Ollama's (its API can pull and push models, a way to the internet even
+// without network access), the config's and the project's.
+func sandboxDenyPorts(cfg config.Config, pc queue.ProjectConfig) []int {
+	ports := []int{11434}
+	if u, err := url.Parse(llm.OllamaURL()); err == nil {
+		if p, err := strconv.Atoi(u.Port()); err == nil && p != 11434 {
+			ports = append(ports, p)
+		}
+	}
+	return append(append(ports, cfg.SandboxDenyPorts...), pc.DenyPorts...)
+}
+
+// gitlinkIn returns the first path in `git diff --raw -z` output whose new
+// mode is a gitlink (a submodule), or "".
+func gitlinkIn(raw string) string {
+	fields := strings.Split(raw, "\x00")
+	for i := 0; i+1 < len(fields); i++ {
+		if !strings.HasPrefix(fields[i], ":") {
+			continue
+		}
+		meta := strings.Fields(fields[i]) // :old new sha sha status
+		if len(meta) >= 5 && meta[1] == "160000" {
+			return fields[i+1]
+		}
+		if len(meta) >= 5 && (meta[4][0] == 'R' || meta[4][0] == 'C') {
+			i++ // two paths
+		}
+		i++
+	}
+	return ""
+}
+
 // commitWork commits the worktree's changes to the task's branch. It
 // returns false when there was nothing to commit.
 func commitWork(t *queue.Task, spec config.ModelSpec, summary string) (bool, error) {
-	wt := queue.WorktreeDir(t.ID)
-	if _, err := tools.RunGit(wt, "add", "-A", "--", ".", ":!"+config.StateDir); err != nil {
+	w, err := tools.OpenWorktree(t.Project, queue.WorktreeDir(t.ID))
+	if err != nil {
 		return false, err
 	}
-	if out, _ := tools.RunGit(wt, "diff", "--cached", "--name-only"); strings.TrimSpace(out) == "" {
+	if _, err := w.Git("add", "-A", "--", ".", ":!"+config.StateDir); err != nil {
+		return false, err
+	}
+	// A nested repository would be committed as a submodule, and git would
+	// read its config: refuse it.
+	if raw, err := w.Git("diff", "--cached", "--raw", "-z", "--ignore-submodules=none"); err != nil {
+		return false, err
+	} else if path := gitlinkIn(raw); path != "" {
+		w.Git("reset", "-q")
+		return false, fmt.Errorf("the change adds a nested git repository (%s); not committed", path)
+	}
+	if out, _ := w.Git("diff", "--cached", "--name-only"); strings.TrimSpace(out) == "" {
 		return false, nil
 	}
 	msg := fmt.Sprintf("mf: %s\n\n%s\n\nTask: %s\nModel: %s (%s)", t.Title, summary, t.ID, spec.Name, spec.Model)
-	if _, err := tools.RunGit(wt, "-c", "user.name=MachineFriends", "-c", "user.email=machinefriends@localhost",
+	if _, err := w.Git("-c", "user.name=MachineFriends", "-c", "user.email=machinefriends@localhost",
 		"commit", "-q", "-m", msg); err != nil {
 		return false, err
 	}
