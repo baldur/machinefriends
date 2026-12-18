@@ -357,12 +357,28 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
 - **Sandbox**: a test command runs the project's code, which the model partly
   wrote, so a task's commands run under macOS's `sandbox-exec` (`"sandbox":
   true`, the default). They may write only to the task's worktree, temporary
-  folders and build caches (not to the repository's `.git`, the worktree's
-  git metadata included: `git status` and `git diff` still work); they can't
-  read SSH keys, AWS or GitHub credentials, keychains, mail, messages,
-  browser data or other tasks (the folders above the worktree, such as
-  `~/.machinefriends`, can be stat'ed, which Node and pnpm need, but not
-  listed or read); they get only a short list of environment variables
+  folders and the task's own build caches (not to the repository's `.git`,
+  the worktree's git metadata included: `git status` and `git diff` still
+  work). Your own caches (`~/Library/Caches`, `~/go/pkg/mod`) are not
+  writable, since your builds use them later outside any sandbox: Go builds
+  with `GOCACHE` and `GOMODCACHE` in the task's folder and takes modules
+  read-only from your module cache's downloads (a `file://` `GOPROXY`), so
+  an offline `go test ./...` works for a project whose modules are already
+  downloaded (the first build in a task is slower: it starts with an empty
+  build cache); `XDG_CACHE_HOME` points there too, and the cache is removed
+  with the worktree. In the home folder they can read only the worktree,
+  the repository's `.git`, their cache and toolchains (`~/go`, `~/sdk`,
+  `~/.cargo`, `~/.rustup`, `~/.nvm`, `~/.volta`, `~/.bun`, `~/.deno`,
+  `~/.pyenv`, `~/.rbenv`, `~/.asdf`, `~/.sdkman`, `~/.local/bin`,
+  `~/.local/share/mise`, `~/.local/share/pnpm`, `~/Library/pnpm`, the
+  folders in `GOROOT`, `GOPATH`, `JAVA_HOME` and similar variables, and
+  `bin` folders on `PATH`); the config's `sandbox_readable` and the
+  project's `readable` add more. Documents, shell history, `~/.config`
+  and everything else there stay unreadable, and SSH keys, AWS, GitHub and
+  Cargo credentials, keychains, mail, messages, browser data and other
+  tasks stay unreadable even inside a readable folder (the folders above
+  the worktree, such as `~/.machinefriends`, can be stat'ed, which Node and
+  pnpm need, but not listed or read); they get only a short list of environment variables
   (`PATH`, `HOME`, `LANG`/`LC_*`, Go's settings, toolchain locations such as
   `JAVA_HOME`, `MF_SOURCE`, `MF_PRIORITY`; a project adds others by name with
   `pass_env`), so tokens and cloud keys in the worker's environment don't
@@ -403,6 +419,8 @@ was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
   "check_minutes": 5,
   "pass_env": ["NODE_OPTIONS"],
   "deny_ports": [5432],
+  "readable": ["~/.config/mytool"],
+  "writable": ["~/Library/Caches/ms-playwright"],
   "auto_apply": {"min_confidence": 0.8, "branch": "main"},
   "apply": ["python3", "chore.py", "apply"]
 }
@@ -431,6 +449,15 @@ itself keep a 2-minute limit.
 `pass_env` names environment variables the task's sandboxed commands get on
 top of the short default list; `deny_ports` adds ports they may not connect
 to (see **Sandbox** above).
+
+`readable` lists folders in the home folder the task's commands may read on
+top of the worktree and toolchains (`setup_writable` folders are readable
+too, so installed packages can reach their store). `writable` lists folders
+they, and the `test` check, may write to, such as a cache a tool insists
+on. A writable folder is shared with everything else that uses it, so a
+task's code can change what's in it: prefer a tool's setting that puts its
+cache in the worktree. As with `setup_writable`, `~` is expanded and `~`,
+`~/Library` or `/` is refused.
 
 `auto_apply` lets the worker commit accepted code changes by itself; see
 [Auto-apply](#auto-apply-changes-that-dont-need-you).

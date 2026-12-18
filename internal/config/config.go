@@ -158,9 +158,13 @@ type Config struct {
 	// SandboxDenyPorts are ports sandboxed commands may not connect to, on
 	// this machine or elsewhere, on top of Ollama's (always), e.g. local
 	// services with data a task shouldn't see.
-	SandboxDenyPorts []int           `json:"sandbox_deny_ports,omitempty"`
-	ExecAllow        []string        `json:"exec_allow"` // extra command prefixes unattended tasks may run
-	Standing         []StandingOrder `json:"standing"`   // recurring work the worker queues by itself
+	SandboxDenyPorts []int `json:"sandbox_deny_ports,omitempty"`
+	// SandboxReadable are folders in the home folder every task's commands
+	// may read, on top of the worktree and the usual toolchain folders, e.g.
+	// a toolchain installed somewhere unusual.
+	SandboxReadable []string        `json:"sandbox_readable,omitempty"`
+	ExecAllow       []string        `json:"exec_allow"` // extra command prefixes unattended tasks may run
+	Standing        []StandingOrder `json:"standing"`   // recurring work the worker queues by itself
 }
 
 // StandingOrder is recurring work: the worker queues a new task from it
@@ -284,6 +288,24 @@ func ExpandHome(p string) string {
 		return filepath.Join(home, strings.TrimPrefix(p, "~"))
 	}
 	return p
+}
+
+// ExpandFolders expands ~ in a setting's list of folders. A relative path,
+// or one that would open up the whole disk or home folder, is an error.
+func ExpandFolders(key string, list []string) ([]string, error) {
+	home, _ := os.UserHomeDir()
+	var out []string
+	for _, p := range list {
+		abs := filepath.Clean(ExpandHome(p))
+		switch {
+		case !filepath.IsAbs(abs):
+			return nil, fmt.Errorf("%s %q: use an absolute path or one starting with ~/", key, p)
+		case abs == "/" || abs == home || abs == filepath.Dir(home) || abs == filepath.Join(home, "Library"):
+			return nil, fmt.Errorf("%s %q: too wide; name the folder itself, e.g. ~/Library/pnpm", key, p)
+		}
+		out = append(out, abs)
+	}
+	return out, nil
 }
 
 func Default() Config {

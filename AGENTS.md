@@ -21,8 +21,9 @@ Packages, lowest first (a package only imports the ones above it):
 - internal/tools: the agent's file and command tools (read/write/edit/list/
   search/exec, all through an os.Root on the working directory), the
   unattended command allowlist (no shell), sandbox.go (sandbox-exec profile
-  for task commands, their environment), git helpers (Worktree: the
-  worker's own git in a task's worktree, which never trusts its .git file)
+  for task commands: what they may read and write, their environment and
+  own build caches), git helpers (Worktree: the worker's own git in a
+  task's worktree, which never trusts its .git file)
 - internal/agent: the agent loop used by queued tasks (system prompt, Run,
   tool-tag parser, native tool calls) and slot settings (/set)
 - internal/queue: tasks as files under flock, per-project .machinefriends.json

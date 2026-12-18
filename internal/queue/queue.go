@@ -250,6 +250,10 @@ func taskFile(id string) string    { return filepath.Join(queueDir(), id+".json"
 func TaskLog(id string) string     { return filepath.Join(TaskDir(id), "log.txt") }
 func WorktreeDir(id string) string { return filepath.Join(TaskDir(id), "worktree") }
 
+// CacheDir is the task's own build caches (Go's, XDG_CACHE_HOME), kept
+// while its worktree is.
+func CacheDir(id string) string { return filepath.Join(TaskDir(id), "cache") }
+
 func NewTaskID() string {
 	b := make([]byte, 2)
 	rand.Read(b)
@@ -424,6 +428,13 @@ type ProjectConfig struct {
 	// connect to, on top of Ollama's and the config's sandbox_deny_ports,
 	// e.g. a development database.
 	DenyPorts []int `json:"deny_ports,omitempty"`
+	// Readable are folders in the home folder the task's commands may read,
+	// on top of the worktree and toolchains, e.g. ["~/.config/mytool"].
+	Readable []string `json:"readable,omitempty"`
+	// Writable are folders the task's commands (and the test check) may
+	// write to, e.g. a cache a tool insists on. They are shared with
+	// everything else that uses them, so a task's code can change them.
+	Writable []string `json:"writable,omitempty"`
 	// AutoApply lets the worker commit a code task's change to the project
 	// without waiting for review, when the task is accepted, its checks
 	// passed and its confidence is high enough. It never pushes. Absent:
@@ -453,19 +464,17 @@ func (a AutoApply) Threshold() float64 {
 // SetupWritablePaths are SetupWritable with ~ expanded. A relative path, or
 // one that would open up the whole disk or home folder, is an error.
 func (pc ProjectConfig) SetupWritablePaths() ([]string, error) {
-	home, _ := os.UserHomeDir()
-	var out []string
-	for _, p := range pc.SetupWritable {
-		abs := filepath.Clean(config.ExpandHome(p))
-		switch {
-		case !filepath.IsAbs(abs):
-			return nil, fmt.Errorf("setup_writable %q: use an absolute path or one starting with ~/", p)
-		case abs == "/" || abs == home || abs == filepath.Dir(home):
-			return nil, fmt.Errorf("setup_writable %q: too wide; name the folder setup needs, e.g. ~/Library/pnpm", p)
-		}
-		out = append(out, abs)
-	}
-	return out, nil
+	return config.ExpandFolders("setup_writable", pc.SetupWritable)
+}
+
+// ReadablePaths and WritablePaths are Readable and Writable, expanded the
+// same way.
+func (pc ProjectConfig) ReadablePaths() ([]string, error) {
+	return config.ExpandFolders("readable", pc.Readable)
+}
+
+func (pc ProjectConfig) WritablePaths() ([]string, error) {
+	return config.ExpandFolders("writable", pc.Writable)
 }
 
 // SetupTimeout is the time limit for the project's setup command.

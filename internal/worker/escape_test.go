@@ -132,7 +132,8 @@ func TestANestedRepositoryIsNotCommitted(t *testing.T) {
 }
 
 // Commands a task runs may no longer write to the worktree's git metadata
-// folder; git status and git diff still work there.
+// folder; git status and git diff still work there, also when the project
+// is in the home folder, which they otherwise can't read.
 func TestSandboxedCommandsCantWriteGitMetadata(t *testing.T) {
 	if !tools.SandboxAvailable() {
 		t.Skip("needs sandbox-exec (and not already inside a sandbox)")
@@ -142,12 +143,20 @@ func TestSandboxedCommandsCantWriteGitMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("HOME", filepath.Dir(task.Project))
 	wd, _ := os.Getwd()
 	t.Cleanup(func() { os.Chdir(wd) })
 	os.Chdir(wt)
-	tools.Current = tools.TaskSandbox(wt, os.Getenv("MF_HOME"), false)
-	tools.Current.DenyWrite = []string{w.CommonDir}
+	cfg, _ := config.Load()
+	sb, err := taskSandbox(task, wt, w, cfg, queue.ProjectConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools.Current = sb
 	defer func() { tools.Current = nil }()
+	if r := tools.ExecArgv(t.Context(), []string{"cat", filepath.Join(task.Project, "main.go")}); r.OK {
+		t.Error("the project's own checkout is in the home folder and isn't readable")
+	}
 	if r := tools.ExecArgv(t.Context(), []string{"sh", "-c", "echo x > " + filepath.Join(w.GitDir, "commondir")}); r.OK {
 		t.Error("a command must not write to the git metadata folder")
 	}
@@ -195,5 +204,55 @@ func TestACodeTaskWithoutItsSandboxIsBlocked(t *testing.T) {
 	items := Inbox([]*queue.Task{task}, task.Updated)
 	if len(items) != 1 || items[0].Kind != InboxBlocked || !strings.Contains(items[0].Detail, "sandbox") {
 		t.Errorf("the inbox should show it: %+v", items)
+	}
+}
+
+// A project's readable and writable folders reach the sandbox, setup's
+// folders are readable, and a folder that is too wide is refused.
+func TestTaskSandboxTakesTheProjectsFolders(t *testing.T) {
+	task, wt := escapeTask(t)
+	w, err := tools.OpenWorktree(task.Project, wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := config.Load()
+	cfg.SandboxReadable = []string{"/opt/everyone"}
+	pc := queue.ProjectConfig{Readable: []string{"/opt/tool"}, Writable: []string{"/opt/cache"}, SetupWritable: []string{"/opt/store"}}
+	sb, err := taskSandbox(task, wt, w, cfg, pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(list []string, p string) bool {
+		for _, x := range list {
+			if x == p {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range []string{"/opt/everyone", "/opt/tool", "/opt/store", w.CommonDir, queue.CacheDir(task.ID)} {
+		if !has(sb.Readable, p) {
+			t.Errorf("%s should be readable: %v", p, sb.Readable)
+		}
+	}
+	if !has(sb.Writable, "/opt/cache") || has(sb.Writable, "/opt/store") {
+		t.Errorf("writable: %v", sb.Writable)
+	}
+	if _, err := taskSandbox(task, wt, w, cfg, queue.ProjectConfig{Readable: []string{"~"}}); err == nil {
+		t.Error("the whole home folder must be refused")
+	}
+}
+
+// A task's cache goes with its worktree, though Go leaves module files
+// read-only.
+func TestRemovingAWorktreeRemovesItsCache(t *testing.T) {
+	task, _ := escapeTask(t)
+	mod := filepath.Join(queue.CacheDir(task.ID), "mod", "example.com", "m@v1")
+	os.MkdirAll(mod, 0755)
+	os.WriteFile(filepath.Join(mod, "go.mod"), []byte("module m\n"), 0444)
+	os.Chmod(mod, 0555)
+	RemoveWorktree(task)
+	if _, err := os.Stat(queue.CacheDir(task.ID)); err == nil {
+		t.Error("the cache should be removed")
 	}
 }

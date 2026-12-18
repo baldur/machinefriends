@@ -80,7 +80,7 @@ func TestSandboxLimitsWritesReadsAndNetwork(t *testing.T) {
 
 func TestTaskSandboxCoversSecrets(t *testing.T) {
 	home, _ := os.UserHomeDir()
-	s := TaskSandbox("/x/tasks/1/worktree", "/x", false)
+	s := TaskSandbox("/x/tasks/1/worktree", "/x/tasks/1/cache", "/x", false)
 	p := s.Profile()
 	for _, want := range []string{home + "/.ssh", home + "/.aws", "/x/tasks/1/worktree"} {
 		if !strings.Contains(p, want) {
@@ -106,7 +106,7 @@ func TestATaskCanStatTheFoldersAboveItsWorktree(t *testing.T) {
 	os.MkdirAll(wt, 0755)
 	os.WriteFile(filepath.Join(mfHome, "config.json"), []byte(`{"secret":1}`), 0644)
 	os.WriteFile(filepath.Join(task, "task.json"), []byte(`{"secret":2}`), 0644)
-	Current = TaskSandbox(wt, mfHome, false)
+	Current = TaskSandbox(wt, filepath.Join(task, "cache"), mfHome, false)
 	defer func() { Current = nil }()
 	ctx := context.Background()
 	for _, dir := range []string{mfHome, filepath.Join(mfHome, "tasks"), task, wt} {
@@ -276,5 +276,92 @@ func TestSandboxWithoutNetworkBlocksUnixSockets(t *testing.T) {
 	Current.Network = true
 	if r := ExecArgv(context.Background(), argv); !strings.Contains(r.Output, "docker") {
 		t.Errorf("with network allowed, it is (as before): %s", r.Output)
+	}
+}
+
+// In the home folder a task's commands read only the worktree, their cache,
+// toolchains and what is added; keys stay unreadable even inside those.
+func TestTaskSandboxReadsOnlyListedHomeFolders(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("sandbox-exec is macOS only")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{"GOPATH", "GOMODCACHE", "GOROOT", "CARGO_HOME"} {
+		t.Setenv(k, "")
+	}
+	write := func(rel, data string) string {
+		p := filepath.Join(home, rel)
+		os.MkdirAll(filepath.Dir(p), 0755)
+		os.WriteFile(p, []byte(data), 0644)
+		return p
+	}
+	private := write("Documents/diary.txt", "s3cret diary")
+	history := write(".zsh_history", "s3cret history")
+	tool := write("go/bin/tool", "a tool")
+	cred := write(".cargo/credentials.toml", "s3cret token")
+	extra := write(".config/mytool/settings", "extra settings")
+	wt := filepath.Join(t.TempDir(), "worktree")
+	os.MkdirAll(wt, 0755)
+	os.WriteFile(filepath.Join(wt, "main.go"), []byte("package main\n"), 0644)
+	Current = TaskSandbox(wt, filepath.Join(t.TempDir(), "cache"), t.TempDir(), false)
+	Current.Readable = append(Current.Readable, filepath.Dir(extra))
+	defer func() { Current = nil }()
+	ctx := context.Background()
+	for _, f := range []string{private, history, cred} {
+		if r := ExecArgv(ctx, []string{"cat", f}); r.OK || strings.Contains(r.Output, "s3cret") {
+			t.Errorf("reading %s must fail: %s", f, r.Output)
+		}
+	}
+	if r := ExecArgv(ctx, []string{"ls", home}); r.OK {
+		t.Errorf("listing the home folder must fail: %s", r.Output)
+	}
+	for _, f := range []string{tool, extra, filepath.Join(wt, "main.go")} {
+		if r := ExecArgv(ctx, []string{"cat", f}); !r.OK {
+			t.Errorf("reading %s should work: %s", f, r.Output)
+		}
+	}
+}
+
+// A task builds with its own Go caches, taking modules offline from the
+// shared module cache, and can't write to the person's own caches.
+func TestTaskBuildsUseTheirOwnCaches(t *testing.T) {
+	if !SandboxAvailable() {
+		t.Skip("sandbox-exec is macOS only")
+	}
+	if testing.Short() {
+		t.Skip("builds the standard library")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs go")
+	}
+	repo, _ := filepath.Abs("../..") // this module: its dependencies are in the shared module cache
+	cache := filepath.Join(t.TempDir(), "cache")
+	Current = TaskSandbox(repo, cache, t.TempDir(), false)
+	defer func() { Current = nil }()
+	ctx := context.Background()
+	t.Chdir(repo)
+	if r := ExecArgv(ctx, []string{"go", "list", "-m", "all"}); !r.OK || !strings.Contains(r.Output, "aws-sdk-go-v2") {
+		t.Fatalf("modules should come from the shared cache, offline: %s", r.Output)
+	}
+	if r := ExecArgv(ctx, []string{"go", "build", "./internal/ui/"}); !r.OK {
+		t.Fatalf("go build should work: %s", r.Output)
+	}
+	if _, err := os.Stat(filepath.Join(cache, "go-build")); err != nil {
+		t.Error("the build should use the task's own cache")
+	}
+	home, _ := os.UserHomeDir()
+	for _, dir := range []string{filepath.Join(home, "Library", "Caches"), sharedModCache(home)} {
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
+		probe := filepath.Join(dir, "mf-sandbox-probe")
+		if r := ExecArgv(ctx, []string{"touch", probe}); r.OK {
+			os.Remove(probe)
+			t.Errorf("writing to %s must fail", dir)
+		}
+	}
+	if r := ExecArgv(ctx, []string{"ls", home}); r.OK {
+		t.Error("listing the home folder must fail")
 	}
 }

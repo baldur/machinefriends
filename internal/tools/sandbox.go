@@ -14,19 +14,22 @@ import (
 // macOS's sandbox-exec. A task's tests run code a model wrote, so without
 // it they could do anything the user can.
 //
-// With a sandbox, commands may write only to the listed folders, can't read
-// the listed private places (keys, credentials, browser data, other tasks),
-// have no network except to this machine unless allowed, can't reach the
-// listed ports (Ollama's: its API can download and upload models, a way
-// out of "no network"), and get only a short list of environment variables.
+// With a sandbox, commands may write only to the listed folders, can read
+// in the home folder only what is listed (the worktree, toolchains) and
+// never the listed secrets, have no network except to this machine unless
+// allowed, can't reach the listed ports (Ollama's: its API can download and
+// upload models, a way out of "no network"), and get only a short list of
+// environment variables.
 type Sandbox struct {
-	Writable  []string // folders commands may write to
+	Writable  []string // folders commands may write to (and read)
 	DenyWrite []string // never writable, even inside Writable (a repository's .git)
-	DenyRead  []string // folders (or files) commands may not read
-	Readable  []string // exceptions inside DenyRead (e.g. the task's own worktree)
+	DenyRead  []string // folders (or files) commands may not read...
+	Readable  []string // ...except these inside them (the worktree, toolchains)
+	Secret    []string // never readable, even inside Readable or Writable
 	Network   bool     // allow outgoing connections beyond localhost
 	DenyPorts []int    // ports commands may not connect to, on any host
 	PassEnv   []string // environment variables passed on top of the default list
+	Env       []string // variables set for commands ("K=V"), e.g. the task's own caches
 }
 
 // Current is the sandbox for commands run by this process; nil runs them
@@ -88,23 +91,117 @@ func (s *Sandbox) WithWritable(extra ...string) *Sandbox {
 	return &c
 }
 
-// TaskSandbox is the sandbox for a task working in worktree. The worktree's
-// git metadata (the project's .git/worktrees/<name>) is readable but not
+// TaskSandbox is the sandbox for a task working in worktree, with cache as
+// its own build-cache folder.
+//
+// Writes: the worktree, cache and temporary folders. Not the person's own
+// caches (~/Library/Caches, ~/go/pkg/mod): their builds use them later,
+// outside any sandbox, so a task could plant altered build outputs or module
+// sources there. Go builds in cache instead, taking modules from the shared
+// module cache read-only (a file:// GOPROXY), so an offline go test works.
+//
+// Reads: nothing in the home folder (or MF_HOME) except the worktree, cache
+// and toolchains installed there (~/go, ~/.cargo, ~/.nvm..., the
+// toolchain variables' folders, bin folders on PATH); the caller adds the
+// repository and the project's extra folders. Keys and credentials stay
+// unreadable even inside those.
+//
+// The worktree's git metadata (the project's .git/worktrees/<name>) is not
 // writable: it says where the repository's config is, and the worker's own
 // git trusts it (see Worktree).
-func TaskSandbox(worktree, mfHome string, network bool) *Sandbox {
+func TaskSandbox(worktree, cache, mfHome string, network bool) *Sandbox {
 	home, _ := os.UserHomeDir()
 	tmp := os.TempDir()
-	writable := []string{worktree, "/private/tmp", "/private/var/folders", "/dev",
-		filepath.Join(home, "Library/Caches"), filepath.Join(home, "go/pkg/mod"), tmp}
-	deny := []string{mfHome}
+	var secret []string
 	for _, p := range []string{".ssh", ".aws", ".gnupg", ".config/gh", ".docker", ".kube", ".netrc", ".git-credentials",
-		".npmrc", ".pypirc", "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Safari",
+		".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml", "Library/Keychains", "Library/Cookies",
+		"Library/Mail", "Library/Messages", "Library/Safari",
 		"Library/Application Support/Google", "Library/Application Support/Firefox", "Library/Application Support/BraveSoftware",
 		"Library/Application Support/Microsoft Edge", "Library/Application Support/1Password"} {
-		deny = append(deny, filepath.Join(home, p))
+		secret = append(secret, filepath.Join(home, p))
 	}
-	return &Sandbox{Writable: writable, DenyRead: deny, Readable: []string{worktree}, Network: network}
+	modcache := sharedModCache(home)
+	readable := append([]string{worktree, cache, modcache}, toolchainDirs(home)...)
+	return &Sandbox{
+		Writable: []string{worktree, cache, "/private/tmp", "/private/var/folders", "/dev", tmp},
+		DenyRead: []string{home, mfHome},
+		Readable: readable,
+		Secret:   secret,
+		Network:  network,
+		Env:      cacheEnv(cache, modcache, network),
+	}
+}
+
+// sharedModCache is the person's Go module cache (go env GOMODCACHE).
+func sharedModCache(home string) string {
+	if m := os.Getenv("GOMODCACHE"); m != "" {
+		return m
+	}
+	if gp := filepath.SplitList(os.Getenv("GOPATH")); len(gp) > 0 && gp[0] != "" {
+		return filepath.Join(gp[0], "pkg", "mod")
+	}
+	return filepath.Join(home, "go", "pkg", "mod")
+}
+
+// cacheEnv points Go (and tools that follow XDG_CACHE_HOME) at the task's
+// cache. Modules come from the shared module cache's downloads, read-only;
+// with the network allowed, then from the usual proxy. Offline, private
+// modules come from there too (no GOPRIVATE: direct fetches can't work), and
+// go.sum still checks every module.
+func cacheEnv(cache, modcache string, network bool) []string {
+	proxy := "file://" + filepath.Join(modcache, "cache", "download")
+	flags := strings.TrimSpace(os.Getenv("GOFLAGS") + " -modcacherw") // so the cache can be removed
+	env := []string{
+		"GOCACHE=" + filepath.Join(cache, "go-build"),
+		"GOMODCACHE=" + filepath.Join(cache, "mod"),
+		"GOFLAGS=" + flags,
+		"XDG_CACHE_HOME=" + filepath.Join(cache, "xdg"),
+	}
+	if network {
+		upstream := os.Getenv("GOPROXY")
+		if upstream == "" {
+			upstream = "https://proxy.golang.org,direct"
+		}
+		return append(env, "GOPROXY="+proxy+","+upstream)
+	}
+	nosum := os.Getenv("GONOSUMDB")
+	if nosum == "" {
+		nosum = os.Getenv("GOPRIVATE")
+	}
+	return append(env, "GOPROXY="+proxy+",off", "GOPRIVATE=", "GONOPROXY=", "GONOSUMDB="+nosum)
+}
+
+// toolchainDirs are folders in home that hold compilers and package
+// managers' own files: commands need to read them to build anything.
+func toolchainDirs(home string) []string {
+	var dirs []string
+	for _, p := range []string{"go", "sdk", ".cargo", ".rustup", ".nvm", ".volta", ".bun", ".deno", ".pyenv", ".rbenv",
+		".asdf", ".sdkman", ".local/bin", ".local/share/mise", ".local/share/pnpm", "Library/pnpm"} {
+		dirs = append(dirs, filepath.Join(home, p))
+	}
+	for _, k := range []string{"GOROOT", "GOMODCACHE", "JAVA_HOME", "PNPM_HOME", "NVM_DIR", "VOLTA_HOME", "CARGO_HOME",
+		"RUSTUP_HOME", "BUN_INSTALL", "PYENV_ROOT"} {
+		if v := os.Getenv(k); v != "" {
+			dirs = append(dirs, v)
+		}
+	}
+	dirs = append(dirs, filepath.SplitList(os.Getenv("GOPATH"))...)
+	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
+		if b := filepath.Base(p); b == "bin" || b == "sbin" {
+			dirs = append(dirs, p)
+		}
+	}
+	var out []string
+	for _, d := range dirs {
+		d = filepath.Clean(d)
+		// Only absolute folders below home; home itself or ~/Library would
+		// open up everything.
+		if rel, err := filepath.Rel(home, d); err == nil && filepath.IsAbs(d) && rel != "." && rel != "Library" &&
+			!strings.HasPrefix(rel, "..") {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // realPath is p as the sandbox sees it (/tmp is /private/tmp).
@@ -129,7 +226,7 @@ func sbQuote(p string) string {
 func (s *Sandbox) readableParents() []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, r := range s.Readable {
+	for _, r := range s.readable() {
 		r = realPath(r)
 		for _, d := range s.DenyRead {
 			d = realPath(d)
@@ -151,6 +248,29 @@ func (s *Sandbox) readableParents() []string {
 	return out
 }
 
+// readable are the exceptions to DenyRead: Readable, and the Writable
+// folders inside a DenyRead one (what a command may write it may read). A
+// Writable folder holding a DenyRead one, such as /private/var/folders,
+// doesn't open it up.
+func (s *Sandbox) readable() []string {
+	out := append([]string(nil), s.Readable...)
+	for _, w := range s.Writable {
+		for _, d := range s.DenyRead {
+			if within(realPath(d), realPath(w)) {
+				out = append(out, w)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// within reports whether p is dir or inside it.
+func within(dir, p string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
 // Profile is the sandbox-exec profile.
 func (s *Sandbox) Profile() string {
 	var b strings.Builder
@@ -169,7 +289,7 @@ func (s *Sandbox) Profile() string {
 			b.WriteString(" (subpath " + sbQuote(d) + ")")
 		}
 		b.WriteString(")")
-		for _, r := range s.Readable {
+		for _, r := range s.readable() {
 			b.WriteString(" (require-not (subpath " + sbQuote(r) + "))")
 		}
 		b.WriteString("))\n")
@@ -180,6 +300,13 @@ func (s *Sandbox) Profile() string {
 			}
 			b.WriteString(")\n")
 		}
+	}
+	if len(s.Secret) > 0 {
+		b.WriteString("(deny file-read* (require-any")
+		for _, d := range s.Secret {
+			b.WriteString(" (subpath " + sbQuote(d) + ")")
+		}
+		b.WriteString("))\n")
 	}
 	// Written as deny, allow, deny: a (require-not ...) rule here would make
 	// macOS ignore the port rules after it.
@@ -206,7 +333,7 @@ var envAllowed = []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", 
 	"MF_SOURCE", "MF_PRIORITY"}
 
 // env is the environment for a command in the sandbox: the allowed
-// variables (and LC_*) from env, plus PassEnv.
+// variables (and LC_*) from env, plus PassEnv, with Env set on top.
 func (s *Sandbox) env(env []string) []string {
 	if s == nil {
 		return env
@@ -215,14 +342,19 @@ func (s *Sandbox) env(env []string) []string {
 	for _, k := range append(append([]string(nil), envAllowed...), s.PassEnv...) {
 		keep[k] = true
 	}
+	set := map[string]bool{}
+	for _, e := range s.Env {
+		k, _, _ := strings.Cut(e, "=")
+		set[k] = true
+	}
 	var out []string
 	for _, e := range env {
 		k, _, _ := strings.Cut(e, "=")
-		if keep[k] || strings.HasPrefix(k, "LC_") {
+		if (keep[k] || strings.HasPrefix(k, "LC_")) && !set[k] {
 			out = append(out, e)
 		}
 	}
-	return out
+	return append(out, s.Env...)
 }
 
 // errNoSandbox: a sandbox was asked for and can't be had.

@@ -458,8 +458,10 @@ func runAgentTask(ctx context.Context, t *queue.Task, spec config.ModelSpec, cfg
 		case tools.SandboxNested:
 			ui.Say("  already inside a sandbox: commands run confined by it, without a second one\n")
 		default:
-			sb := tools.TaskSandbox(wt, config.Home(), pc.Network)
-			sb.DenyWrite = []string{w.CommonDir} // even when the project is somewhere writable, like /tmp
+			sb, err := taskSandbox(t, wt, w, cfg, pc)
+			if err != nil {
+				return plain("failed", err.Error())
+			}
 			sb.DenyPorts = sandboxDenyPorts(cfg, pc)
 			sb.PassEnv = pc.PassEnv
 			tools.Current = sb
@@ -744,6 +746,7 @@ func resetWorktree(t *queue.Task, tip string) {
 }
 
 func RemoveWorktree(t *queue.Task) {
+	defer removeCache(t.ID)
 	root, err := queue.GitRoot(t.Project)
 	if err != nil {
 		return
@@ -751,6 +754,50 @@ func RemoveWorktree(t *queue.Task) {
 	os.Chdir(t.Project)
 	tools.RunGit(root, "worktree", "remove", "--force", queue.WorktreeDir(t.ID))
 	tools.RunGit(root, "worktree", "prune")
+}
+
+// taskSandbox is the sandbox for the task's commands in worktree w.
+func taskSandbox(t *queue.Task, wt string, w *tools.Worktree, cfg config.Config, pc queue.ProjectConfig) (*tools.Sandbox, error) {
+	cache := queue.CacheDir(t.ID)
+	if err := os.MkdirAll(cache, 0755); err != nil {
+		return nil, err
+	}
+	sb := tools.TaskSandbox(wt, cache, config.Home(), pc.Network)
+	sb.DenyWrite = []string{w.CommonDir} // even when the project is somewhere writable, like /tmp
+	// git status and diff read the repository; setup's folders (a package
+	// store) are read by the installed packages' links.
+	sb.Readable = append(sb.Readable, w.CommonDir)
+	global, err := config.ExpandFolders("sandbox_readable", cfg.SandboxReadable)
+	if err != nil {
+		return nil, err
+	}
+	sb.Readable = append(sb.Readable, global...)
+	for _, f := range []func() ([]string, error){pc.ReadablePaths, pc.SetupWritablePaths} {
+		dirs, err := f()
+		if err != nil {
+			return nil, fmt.Errorf(".machinefriends.json: %w", err)
+		}
+		sb.Readable = append(sb.Readable, dirs...)
+	}
+	writable, err := pc.WritablePaths()
+	if err != nil {
+		return nil, fmt.Errorf(".machinefriends.json: %w", err)
+	}
+	sb.Writable = append(sb.Writable, writable...)
+	return sb, nil
+}
+
+// removeCache removes a task's cache folder. Go leaves module files
+// read-only; make the folders writable first (not following symlinks).
+func removeCache(id string) {
+	dir := queue.CacheDir(id)
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			os.Chmod(p, 0755)
+		}
+		return nil
+	})
+	os.RemoveAll(dir)
 }
 
 // sandboxDenyPorts are the ports a task's commands may not connect to:
