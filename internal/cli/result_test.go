@@ -224,7 +224,7 @@ func TestStandingTextShowsGoalsAndShares(t *testing.T) {
 		{Project: "/p/app", Status: queue.StatusDone, Updated: now, Attempts: []queue.Attempt{{Model: "command", Started: now.Add(-time.Hour), Ended: now}}},
 	}
 	got := ui.StripANSI(standingText(cfg, tasks, now, 160))
-	for _, want := range []string{"Standing orders  1", "✓ photos", "30 min", "30,000 photos · 25%", "1h 50%", "submitted 60 photos",
+	for _, want := range []string{"Standing orders  1", "✓ photos", "every 30 min", "25%  30,000 photos left", "machine 1h in 24 h (50%)", "submitted 60 photos",
 		"Other work  1", "app", "1h 50%"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)

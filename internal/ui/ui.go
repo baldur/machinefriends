@@ -41,6 +41,7 @@ type plainUI struct {
 	mu          sync.Mutex
 	line        *liner.State
 	tty         bool
+	color       bool // colours stay in; otherwise they are taken out
 	statusShown bool
 	route       string
 	live        string // slot whose reply is printing right now
@@ -59,8 +60,21 @@ func NewPlainUI(line *liner.State) *plainUI {
 	return &plainUI{
 		line:    line,
 		tty:     isatty.IsTerminal(os.Stdout.Fd()),
+		color:   ColorOn(isatty.IsTerminal(os.Stdout.Fd())),
 		pending: map[string]*pendingReply{},
 	}
+}
+
+// ColorOn says whether output gets colours: on a terminal, unless NO_COLOR
+// is set; elsewhere (a file, a pipe, a script) only with CLICOLOR_FORCE.
+func ColorOn(tty bool) bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	if f := os.Getenv("CLICOLOR_FORCE"); f != "" && f != "0" {
+		return true
+	}
+	return tty
 }
 
 func (u *plainUI) clearStatus() {
@@ -72,6 +86,9 @@ func (u *plainUI) clearStatus() {
 
 func (u *plainUI) out(s string) {
 	u.clearStatus()
+	if !u.color {
+		s = StripANSI(s)
+	}
 	fmt.Print(s)
 }
 

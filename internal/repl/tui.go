@@ -95,6 +95,44 @@ func (p *pane) append(s string) {
 	p.refresh(false)
 }
 
+// set replaces the pane's text (the worklist, redrawn every 2 seconds),
+// keeping the reader's place.
+func (p *pane) set(text string) {
+	p.log.Reset()
+	p.log.WriteString(strings.ReplaceAll(text, "\t", "    "))
+	if p.vp.Width <= 0 {
+		return
+	}
+	atBottom, off := p.vp.AtBottom(), p.vp.YOffset
+	p.vp.SetContent(ansi.Wrap(p.log.String(), p.vp.Width, ""))
+	if !atBottom || off == 0 {
+		p.vp.SetYOffset(off)
+	}
+}
+
+// below is how many lines of the pane are under what it shows: 0 at the
+// bottom, where new text appears.
+func (p *pane) below() int {
+	return max(0, p.vp.TotalLineCount()-p.vp.YOffset-p.vp.Height)
+}
+
+// scrollHint says the reader is looking at older text, and how to get back.
+func (p *pane) scrollHint() string {
+	n := p.below()
+	if n == 0 {
+		return ""
+	}
+	return ui.ColorYellow + fmt.Sprintf("↓ %d more lines below", n) + ui.ColorReset + ui.ColorDim + " · end: latest" + ui.ColorReset
+}
+
+func (p *pane) scroll(lines int) {
+	if lines < 0 {
+		p.vp.ScrollUp(-lines)
+	} else {
+		p.vp.ScrollDown(lines)
+	}
+}
+
 func (p *pane) newline() {
 	if s := p.log.String(); s != "" && !strings.HasSuffix(s, "\n") {
 		p.append("\n")
@@ -133,6 +171,8 @@ type tuiModel struct {
 	console     *pane
 	showConsole bool
 	showQueue   bool
+	queuePane   *pane
+	mouse       bool // the mouse wheel scrolls; off, the terminal selects text
 	queueText   string
 	queueSum    string
 	route       string
@@ -164,18 +204,56 @@ func newTUIModel(s *session.Session) *tuiModel {
 		in.Placeholder = "ask " + s.Slots[0].Name + " how MachineFriends works, or anything else · @name picks slots · /help"
 	}
 	in.Focus()
-	m := &tuiModel{sess: s, panes: map[string]*pane{}, console: &pane{}, input: in}
+	m := &tuiModel{sess: s, panes: map[string]*pane{}, console: &pane{}, queuePane: &pane{}, input: in, mouse: true}
 	m.console.append(fmt.Sprintf("%sMachineFriends v%s%s\n\n%s", ui.ColorBold, config.Version, ui.ColorReset, commandHelp()))
 	if len(s.Slots) > 0 && s.Slots[0].Mode == "guide" {
 		m.console.append(fmt.Sprintf("\n  %s knows how MachineFriends works: ask it anything (/mode %s chat for a plain model)\n", s.Slots[0].Name, s.Slots[0].Name))
 	}
+	m.restoreTranscripts()
 	m.snapshot()
 	return m
 }
 
+// restoreTranscripts puts a resumed session's conversations back in the
+// columns, so they can be scrolled back through: what you said and what
+// each slot answered (not the system prompt or tool results).
+func (m *tuiModel) restoreTranscripts() {
+	for _, a := range m.sess.Slots {
+		p := m.pane(a.Name)
+		said := func(you bool, text string) {
+			text = strings.TrimSpace(text)
+			if text == "" {
+				return
+			}
+			if you {
+				if p.log.Len() > 0 {
+					p.append("\n")
+				}
+				p.append(ui.ColorGreen + "you: " + ui.ColorReset + text + "\n\n")
+				return
+			}
+			p.append(text + "\n")
+		}
+		if m.sess.Shared {
+			for _, e := range m.sess.Log {
+				if e.From == "user" || strings.EqualFold(e.From, a.Name) {
+					said(e.From == "user", e.Content)
+				}
+			}
+			continue
+		}
+		for _, msg := range a.Messages {
+			switch msg.Role {
+			case "user", "assistant":
+				said(msg.Role == "user", msg.Content)
+			}
+		}
+	}
+}
+
 func runTUI(s *session.Session) error {
 	m := newTUIModel(s)
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	prev := ui.Current
 	ui.Current = &tuiUI{p}
 	llm.ModelInfoFetched = func() { p.Send(refreshMsg{}) }
@@ -246,6 +324,7 @@ func (m *tuiModel) layout() {
 	}
 	area := max(m.height-2, 3)
 	m.console.resize(m.width, area-1)
+	m.queuePane.resize(m.width, area-1)
 	vis := m.visible()
 	if len(vis) == 0 {
 		return
@@ -363,6 +442,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case queueMsg:
 		m.queueText, m.queueSum = msg.text, msg.summary
+		m.queuePane.set(msg.text)
 		if !msg.tick {
 			return m, nil // an extra refresh (ctrl-w); the regular one keeps running
 		}
@@ -389,6 +469,17 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyMsg:
 		return m.handleKey(msg)
+	case tea.MouseMsg:
+		if msg.Action != tea.MouseActionPress {
+			return m, nil
+		}
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollAt(msg.X, -3)
+		case tea.MouseButtonWheelDown:
+			m.scrollAt(msg.X, 3)
+		}
+		return m, nil
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
@@ -424,20 +515,39 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.showConsole = false
 		}
 		return m, func() tea.Msg { return loadQueue() }
-	case tea.KeyPgUp, tea.KeyPgDown:
-		var cmds []tea.Cmd
-		if m.showConsole {
-			var cmd tea.Cmd
-			m.console.vp, cmd = m.console.vp.Update(msg)
-			return m, cmd
+	case tea.KeyF2:
+		m.mouse = !m.mouse
+		if m.mouse {
+			return m, tea.EnableMouseCellMotion
 		}
-		for _, v := range m.visible() {
-			p := m.pane(v.name)
-			var cmd tea.Cmd
-			p.vp, cmd = p.vp.Update(msg)
-			cmds = append(cmds, cmd)
+		return m, tea.DisableMouse
+	case tea.KeyPgUp, tea.KeyPgDown, tea.KeyShiftUp, tea.KeyShiftDown, tea.KeyCtrlUp, tea.KeyCtrlDown:
+		for _, p := range m.scrolled(-1) {
+			switch msg.Type {
+			case tea.KeyPgUp:
+				p.scroll(-max(1, p.vp.Height-2))
+			case tea.KeyPgDown:
+				p.scroll(max(1, p.vp.Height-2))
+			case tea.KeyShiftUp, tea.KeyCtrlUp:
+				p.scroll(-3)
+			default:
+				p.scroll(3)
+			}
 		}
-		return m, tea.Batch(cmds...)
+		return m, nil
+	case tea.KeyEnd, tea.KeyHome, tea.KeyCtrlEnd, tea.KeyCtrlHome:
+		// With nothing typed, home and end move the transcript instead of the cursor.
+		if m.input.Value() != "" && (msg.Type == tea.KeyEnd || msg.Type == tea.KeyHome) {
+			break
+		}
+		for _, p := range m.scrolled(-1) {
+			if msg.Type == tea.KeyEnd || msg.Type == tea.KeyCtrlEnd {
+				p.vp.GotoBottom()
+			} else {
+				p.vp.GotoTop()
+			}
+		}
+		return m, nil
 	case tea.KeyUp:
 		if m.histPos > 0 {
 			m.histPos--
@@ -489,6 +599,33 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// scrolled is what a scroll moves: the worklist or the console when shown,
+// else the column under the mouse at x, or every column when x < 0 (keys).
+func (m *tuiModel) scrolled(x int) []*pane {
+	switch {
+	case m.showQueue:
+		return []*pane{m.queuePane}
+	case m.showConsole:
+		return []*pane{m.console}
+	}
+	var out []*pane
+	left := 0
+	for _, v := range m.visible() {
+		p := m.pane(v.name)
+		if x < 0 || (x >= left && x < left+p.vp.Width+1) {
+			out = append(out, p)
+		}
+		left += p.vp.Width + 1 // the separator
+	}
+	return out
+}
+
+func (m *tuiModel) scrollAt(x, lines int) {
+	for _, p := range m.scrolled(x) {
+		p.scroll(lines)
+	}
+}
+
 // fit truncates or pads a line to exactly w cells.
 func fit(s string, w int) string {
 	if lipgloss.Width(s) > w {
@@ -504,14 +641,10 @@ func (m *tuiModel) View() string {
 	area := max(m.height-2, 3)
 	var body string
 	if m.showQueue {
-		title := fit(ui.ColorBold+" worklist"+ui.ColorReset+ui.ColorDim+"  (ctrl-w or esc: back to the slots)"+ui.ColorReset, m.width)
-		var lines []string
-		for _, l := range strings.Split(strings.TrimRight(m.queueText, "\n"), "\n") {
-			lines = append(lines, fit(l, m.width))
-		}
-		body = title + "\n" + strings.Join(lines[:min(len(lines), max(area-1, 0))], "\n")
+		title := fit(ui.ColorBold+" worklist"+ui.ColorReset+ui.ColorDim+"  (ctrl-w or esc: back to the slots)  "+ui.ColorReset+m.queuePane.scrollHint(), m.width)
+		body = title + "\n" + m.queuePane.vp.View()
 	} else if m.showConsole {
-		title := fit(ui.ColorBold+" console"+ui.ColorReset+ui.ColorDim+"  (esc: back to the slots)"+ui.ColorReset, m.width)
+		title := fit(ui.ColorBold+" console"+ui.ColorReset+ui.ColorDim+"  (esc: back to the slots)  "+ui.ColorReset+m.console.scrollHint(), m.width)
 		body = title + "\n" + m.console.vp.View()
 	} else {
 		body = m.columnsView(area)
@@ -553,6 +686,12 @@ func (m *tuiModel) columnsView(area int) string {
 		if p.status != "" {
 			footer = ui.ColorDim + p.status + ui.ColorReset
 		}
+		if hint := p.scrollHint(); hint != "" {
+			if p.status != "" {
+				hint = ui.ColorDim + p.status + " · " + ui.ColorReset + hint
+			}
+			footer = hint
+		}
 		lines = append(lines, fit(" "+footer, w))
 		cols = append(cols, lines)
 	}
@@ -588,7 +727,18 @@ func (m *tuiModel) statusBar() string {
 	if m.queueSum != "" {
 		left += barStyle.Render("│ queue: " + m.queueSum + " ")
 	}
-	right := barStyle.Render(" ctrl-w worklist · esc console · ctrl-c cancel ")
+	mouse := "f2 select text"
+	if !m.mouse {
+		mouse = "f2 wheel scrolls"
+	}
+	// The longest hint that fits: scrolling and keys, then less.
+	var right string
+	for _, hint := range []string{" wheel/pgup scroll · " + mouse + " · ctrl-w worklist · esc console ", " " + mouse + " · ctrl-w · esc ", ""} {
+		right = barStyle.Render(hint)
+		if m.width-lipgloss.Width(left)-lipgloss.Width(right) >= 0 {
+			break
+		}
+	}
 	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 0 {
 		return ansi.Truncate(left, m.width, "…")

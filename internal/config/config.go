@@ -165,6 +165,18 @@ type Config struct {
 	SandboxReadable []string        `json:"sandbox_readable,omitempty"`
 	ExecAllow       []string        `json:"exec_allow"` // extra command prefixes unattended tasks may run
 	Standing        []StandingOrder `json:"standing"`   // recurring work the worker queues by itself
+	// Focus: only these standing orders run until it ends (see Focus).
+	Focus *Focus `json:"focus,omitempty"`
+}
+
+// Focus narrows the standing orders to a few: the others queue nothing and
+// their waiting tasks are held. Tasks submitted by hand and other programs'
+// work run as usual. It ends at Ends, or, with Until "done", for each
+// order once its goal is reached (all of them reached ends the focus).
+type Focus struct {
+	Orders []string  `json:"orders"`
+	Until  string    `json:"until,omitempty"` // "done"
+	Ends   time.Time `json:"ends,omitzero"`
 }
 
 // StandingOrder is recurring work: the worker queues a new task from it
@@ -192,6 +204,11 @@ type StandingOrder struct {
 	Enabled         bool     `json:"enabled"`
 	Goal            string   `json:"goal,omitempty"`  // what it's working towards, e.g. "label every photo"
 	Share           float64  `json:"share,omitempty"` // weight in the fair share of machine time (default 1)
+	// ShareAuto: the share follows the machine time the order still needs,
+	// so orders with a defined end finish at about the same time.
+	ShareAuto bool `json:"share_auto,omitempty"`
+	// Background: runs only when no other work wants the machine.
+	Background bool `json:"background,omitempty"`
 
 	Problem string `json:"-"` // why a chore couldn't be read (set by Orders)
 }
@@ -211,6 +228,7 @@ type ChoreManifest struct {
 	Priority        int      `json:"priority"`
 	Goal            string   `json:"goal,omitempty"`
 	Share           float64  `json:"share,omitempty"`
+	Background      bool     `json:"background,omitempty"`
 }
 
 // ReadChore reads the chore manifest in dir/.machinefriends.json.
@@ -273,9 +291,10 @@ func (c Config) Orders() []StandingOrder {
 		if r.Goal == "" {
 			r.Goal = m.Goal
 		}
-		if r.Share == 0 {
+		if r.Share == 0 && !r.ShareAuto {
 			r.Share = m.Share
 		}
+		r.Background = r.Background || m.Background
 		out = append(out, r)
 	}
 	return out

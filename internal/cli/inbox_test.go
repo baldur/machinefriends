@@ -24,8 +24,8 @@ func TestInboxText(t *testing.T) {
 		{ID: "a1", Title: "tidy", Status: queue.StatusDone, AppliedCommit: "abcdef1234", Applied: now, Project: "/p"},
 	}, now)
 	s := ui.StripANSI(inboxText(items, 120))
-	for _, want := range []string{"Questions  1", "? q1 ", "label photos", "keep the logos?", `→ machinefriends answer q1 "..."`,
-		"Applied for you  1 · last 7 days", "✓ a1 ", "machinefriends revert a1"} {
+	for _, want := range []string{"Questions  1", "? label photos", "· q1", "keep the logos?", `→ machinefriends answer q1 "..."`,
+		"Applied for you  1 · last 7 days", "✓ tidy", "· a1", "machinefriends revert a1"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("inbox should show %q:\n%s", want, s)
 		}

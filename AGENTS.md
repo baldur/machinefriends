@@ -34,7 +34,8 @@ Packages, lowest first (a package only imports the ones above it):
   two passes), busy detection, model health, lease.go (granting leases),
   capabilities.go (what the installation offers; capabilities.json),
   autoapply.go (committing accepted changes, revert), inbox.go (what needs
-  the person; notifications), summary.go (the daily summary), health.go
+  the person; notifications), summary.go (the daily summary), share.go (focus, background,
+  shares and the time a standing order has left), health.go
   (models on cooldown, broken models)
 - internal/session: slots, @targets, chat sends, shared transcript, queueing
   agent-slot messages, guide mode (read-only tools, MachineFriends' docs),

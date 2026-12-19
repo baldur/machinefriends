@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -135,37 +138,17 @@ func Chore(args []string) error {
 	}
 	switch args[0] {
 	case "list":
-		orders := cfg.Orders()
-		if len(orders) == 0 {
-			ui.Say("no chores or standing orders yet: machinefriends chore add PATH\n")
-		}
 		tasks, _ := queue.List()
-		lastRun := map[string]time.Time{}
-		for _, t := range tasks {
-			if t.Group != "" && t.Finished() && t.Updated.After(lastRun[t.Group]) {
-				lastRun[t.Group] = t.Updated
+		if len(args) > 1 && args[1] == "--json" {
+			views, _, _ := orderViews(cfg, tasks, time.Now())
+			if views == nil {
+				views = []orderView{}
 			}
+			data, _ := json.MarshalIndent(views, "", "  ")
+			fmt.Fprintln(os.Stdout, string(data))
+			return nil
 		}
-		for _, o := range orders {
-			state := "on"
-			if !o.Enabled {
-				state = "off"
-			}
-			from := "inline in config.json"
-			if o.Chore != "" {
-				from = o.Chore
-			}
-			last := "never run"
-			if at, ok := lastRun["standing:"+o.Name]; ok {
-				last = "last run " + When(at)
-			}
-			ui.Say("%-16s %-3s %s  %s  (%s)\n", o.Name, state, schedule(o), last, from)
-			if o.Problem != "" {
-				ui.Say("                 ! %s\n", o.Problem)
-			} else if o.Goal != "" {
-				ui.Say("                 goal: %s\n", o.Goal)
-			}
-		}
+		ui.Say("%s", choreListText(cfg, tasks, time.Now()))
 		return nil
 	case "add":
 		if len(args) < 2 {
@@ -216,8 +199,313 @@ func Chore(args []string) error {
 			return nil
 		}
 		return fmt.Errorf("no standing order called %q (machinefriends chore list)", args[1])
+	case "set":
+		if len(args) < 3 {
+			return errors.New(choreSetHelp)
+		}
+		i := slices.IndexFunc(cfg.Standing, func(o config.StandingOrder) bool { return o.Name == args[1] })
+		if i < 0 {
+			return fmt.Errorf("no standing order called %q (machinefriends chore list)", args[1])
+		}
+		o := cfg.Standing[i]
+		for _, kv := range args[2:] {
+			if err := setOrder(&o, kv); err != nil {
+				return err
+			}
+		}
+		cfg.Standing[i] = o
+		if err := config.Save(cfg); err != nil {
+			return err
+		}
+		for _, r := range cfg.Orders() {
+			if r.Name == o.Name {
+				ui.Say("%s: %s · %s\n", r.Name, schedule(r), sharingLine(r, o, nil))
+			}
+		}
+		return nil
 	}
-	return fmt.Errorf("chore [list | add PATH [--off] | on NAME | off NAME | remove NAME], got %q", args[0])
+	return fmt.Errorf("chore [list | add PATH [--off] | on NAME | off NAME | set NAME KEY=VALUE... | remove NAME], got %q", args[0])
+}
+
+const choreSetHelp = `chore set NAME KEY=VALUE...
+  share=N         N times the machine time of an order with share 1
+  share=auto      follow the machine time it still needs, so orders with an
+                  end finish together
+  background      run only when no other work wants the machine
+                  (foreground undoes it)
+  every=MIN       minutes between runs
+  at=HH:MM        once a day from this time instead
+  priority=N      higher goes first (0 = the chore's own)
+  KEY=            back to what the chore itself says`
+
+// setOrder applies one chore set KEY=VALUE to an order's entry in
+// config.json; the chore's manifest is left alone, and an empty value
+// clears the override.
+func setOrder(o *config.StandingOrder, kv string) error {
+	key, val, _ := strings.Cut(kv, "=")
+	num := func() (float64, error) {
+		if val == "" {
+			return 0, nil
+		}
+		n, err := strconv.ParseFloat(val, 64)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("%s: %q is not a number", key, val)
+		}
+		return n, nil
+	}
+	switch key {
+	case "background":
+		o.Background = true
+	case "foreground":
+		o.Background = false
+	case "share":
+		if val == "auto" {
+			o.Share, o.ShareAuto = 0, true
+			return nil
+		}
+		n, err := num()
+		if err != nil {
+			return err
+		}
+		o.Share, o.ShareAuto = n, false
+	case "every":
+		n, err := num()
+		if err != nil {
+			return err
+		}
+		o.IntervalMinutes, o.At = n, ""
+	case "at":
+		if val != "" {
+			if _, err := time.Parse("15:04", val); err != nil {
+				return fmt.Errorf("at: %q is not a time like 05:00", val)
+			}
+		}
+		o.At = val
+		if val != "" {
+			o.IntervalMinutes = 0
+		}
+	case "priority":
+		if val == "" {
+			o.Priority = 0
+			return nil
+		}
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("priority: %q is not a whole number", val)
+		}
+		o.Priority = n
+	default:
+		return fmt.Errorf("unknown setting %q\n%s", key, choreSetHelp)
+	}
+	return nil
+}
+
+// choreListText is every standing order, one block each: whether it's on,
+// its schedule and last run, how it shares the Mac, its goal and where it
+// comes from.
+func choreListText(cfg config.Config, tasks []*queue.Task, now time.Time) string {
+	orders := cfg.Orders()
+	if len(orders) == 0 {
+		return "no chores or standing orders yet: machinefriends chore add PATH\n"
+	}
+	outlooks := map[string]*worker.Outlook{}
+	for _, ol := range worker.Outlooks(cfg, tasks, now) {
+		outlooks[ol.Name] = ol
+	}
+	raw := map[string]config.StandingOrder{}
+	for _, o := range cfg.Standing {
+		raw[o.Name] = o
+	}
+	lastRun := map[string]time.Time{}
+	for _, t := range tasks {
+		if t.Group != "" && t.Finished() && t.Updated.After(lastRun[t.Group]) {
+			lastRun[t.Group] = t.Updated
+		}
+	}
+	sort.SliceStable(orders, func(i, j int) bool { return orders[i].Enabled && !orders[j].Enabled }) // what's off goes last
+	var b strings.Builder
+	if f := worker.ActiveFocus(cfg, tasks, now); f != nil {
+		fmt.Fprintf(&b, "%s◎ focus%s %s%s\n\n", ui.ColorYellow, ui.ColorReset, focusText(*cfg.Focus, f), dim(" · machinefriends focus off"))
+	}
+	for i, o := range orders {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		ol := outlooks[o.Name]
+		state, color := "on", ui.ColorGreen
+		switch {
+		case o.Problem != "":
+			state, color = "can't run", ui.ColorRed
+		case !o.Enabled:
+			state, color = "off", ui.ColorDim
+		case ol != nil && ol.Held:
+			state, color = "held by the focus", ui.ColorYellow
+		case o.Background:
+			state, color = "background", ui.ColorBlue
+		}
+		name := ui.ColorBold + o.Name + ui.ColorReset
+		if !o.Enabled {
+			name = dim(o.Name)
+		}
+		last := "never run"
+		if at, ok := lastRun["standing:"+o.Name]; ok {
+			last = "last run " + When(at)
+		}
+		fmt.Fprintf(&b, "%s●%s %s  %s%s%s  %s\n", color, ui.ColorReset, name, color, state, ui.ColorReset, dim(schedule(o)+" · "+last))
+		if o.Problem != "" {
+			fmt.Fprintf(&b, "  %s%s%s\n", ui.ColorRed, o.Problem, ui.ColorReset)
+		}
+		if o.Enabled {
+			fmt.Fprintf(&b, "  %s\n", sharingLine(o, raw[o.Name], ol))
+		}
+		if o.Goal != "" {
+			fmt.Fprintf(&b, "  %s\n", dim("goal: "+o.Goal))
+		}
+		from := "inline in config.json"
+		if o.Chore != "" {
+			from = o.Chore
+		}
+		fmt.Fprintf(&b, "  %s\n", dim(from))
+	}
+	return b.String()
+}
+
+// sharingLine is how an order shares the machine, e.g. "share 3 → 50%,
+// priority 0", with "(set)" on what config.json overrides.
+func sharingLine(o, raw config.StandingOrder, ol *worker.Outlook) string {
+	mark := func(set bool) string {
+		if set && raw.Chore != "" {
+			return " (set)"
+		}
+		return ""
+	}
+	var parts []string
+	switch {
+	case o.Background:
+		parts = append(parts, "background"+mark(raw.Background))
+	case o.ShareAuto:
+		parts = append(parts, "share auto"+mark(true))
+	default:
+		share := o.Share
+		if share <= 0 {
+			share = 1
+		}
+		parts = append(parts, "share "+strconv.FormatFloat(share, 'g', 3, 64)+mark(raw.Share > 0))
+	}
+	if ol != nil {
+		switch {
+		case ol.Done():
+			parts[0] += " · goal reached"
+		case ol.Aim > 0:
+			parts[0] += fmt.Sprintf(" → %d%% of the orders' time", int(100*ol.Aim+0.5))
+		}
+	}
+	parts = append(parts, fmt.Sprintf("priority %d%s", o.Priority, mark(raw.Priority != 0)))
+	if raw.Chore != "" && (raw.IntervalMinutes > 0 || raw.At != "") {
+		parts = append(parts, "schedule (set)")
+	}
+	return strings.Join(parts, " · ")
+}
+
+// FocusCmd narrows the standing orders to a few for a while.
+func FocusCmd(args []string) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	tasks, _ := queue.List()
+	now := time.Now()
+	if len(args) == 0 {
+		if f := worker.ActiveFocus(cfg, tasks, now); f != nil {
+			ui.Say("focus: %s\n", focusText(*cfg.Focus, f))
+		} else {
+			ui.Say("no focus: every standing order that's on takes its share\n")
+		}
+		return nil
+	}
+	if args[0] == "off" {
+		cfg.Focus = nil
+		if err := config.Save(cfg); err != nil {
+			return err
+		}
+		ui.Say("focus off: every standing order that's on takes its share again\n")
+		return nil
+	}
+	f := config.Focus{}
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; a {
+		case "--until", "--for":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s needs a value", a)
+			}
+			i++
+			if a == "--until" {
+				if args[i] != "done" {
+					return fmt.Errorf("--until done is the only one (or --for 8h)")
+				}
+				f.Until = "done"
+				continue
+			}
+			d, err := parseDays(args[i])
+			if err != nil {
+				return err
+			}
+			f.Ends = now.Add(d)
+		default:
+			found := false
+			for _, o := range cfg.Orders() {
+				if o.Name == a {
+					found = true
+					if !o.Enabled {
+						return fmt.Errorf("%s is off: machinefriends chore on %s first", a, a)
+					}
+				}
+			}
+			if !found {
+				return fmt.Errorf("no standing order called %q (machinefriends chore list)", a)
+			}
+			f.Orders = append(f.Orders, a)
+		}
+	}
+	if len(f.Orders) == 0 {
+		return errors.New(focusHelp)
+	}
+	cfg.Focus = &f
+	if err := config.Save(cfg); err != nil {
+		return err
+	}
+	ui.Say("focus: %s\nother standing orders queue nothing and their waiting tasks are held; your own tasks still run\n", focusText(f, f.Orders))
+	return nil
+}
+
+const focusHelp = `focus NAME... [--until done | --for 8h]   only these standing orders run
+focus off                                  every order takes its share again
+focus                                      show the focus`
+
+// focusText is the focus in words: "s3-vault, gdrive until each is done".
+func focusText(f config.Focus, active []string) string {
+	s := strings.Join(active, ", ")
+	if f.Until == "done" {
+		s += " until done"
+	}
+	if !f.Ends.IsZero() {
+		s += " until " + Stamp(f.Ends)
+	}
+	return s
+}
+
+// parseDays is time.ParseDuration plus "2d".
+func parseDays(s string) (time.Duration, error) {
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		if d, err := strconv.ParseFloat(n, 64); err == nil && d > 0 {
+			return time.Duration(d * float64(24*time.Hour)), nil
+		}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%q is not a length of time like 8h or 2d", s)
+	}
+	return d, nil
 }
 
 func schedule(o config.StandingOrder) string {

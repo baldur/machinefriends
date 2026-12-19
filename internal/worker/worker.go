@@ -301,6 +301,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 
 	w.autoApply(tasks)
 	w.unblock(cfg, tasks, time.Now())
+	focus := ActiveFocus(cfg, tasks, time.Now())
 
 	// Candidates: queued tasks whose dependency has finished.
 	var waiting []*queue.Task
@@ -329,10 +330,15 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 			w.SetNote(t, queue.StatusQueued, why)
 			continue
 		}
+		if why := HeldBy(focus, t); why != "" && t.Status == queue.StatusQueued {
+			w.SetNote(t, queue.StatusQueued, why)
+			continue
+		}
 		waiting = append(waiting, t)
 	}
 	now := time.Now()
-	orderWaiting(waiting, MachineTime(cfg, tasks, now.Add(-24*time.Hour), now), shares(cfg), now)
+	share, background := sharing(Outlooks(cfg, tasks, now))
+	orderWaiting(waiting, MachineTime(cfg, tasks, now.Add(-24*time.Hour), now), share, background, now)
 
 	local, cloud := 0, 0
 	for _, rt := range w.Running {
@@ -682,16 +688,6 @@ func MachineTime(cfg config.Config, tasks []*queue.Task, from, to time.Time) map
 	return used
 }
 
-func shares(cfg config.Config) map[string]float64 {
-	out := map[string]float64{}
-	for _, o := range cfg.Orders() {
-		if o.Share > 0 {
-			out["standing:"+o.Name] = o.Share
-		}
-	}
-	return out
-}
-
 // starveAfter is how long a task may wait for its turn before it goes ahead
 // of higher-priority work: priority decides who goes first, not who never
 // goes (a chore that always has its next batch queued would otherwise keep
@@ -708,12 +704,12 @@ func waitedSince(t *queue.Task) time.Time {
 	return since
 }
 
-// orderWaiting sorts the queue: tasks that have waited longer than
-// starveAfter first (oldest first), then higher priority first; within a
-// priority, the source that has had the least machine time lately (divided
-// by its share) goes next, so no one kind of work takes over; then oldest
-// first.
-func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share map[string]float64, now time.Time) {
+// orderWaiting sorts the queue: background orders' tasks after all other
+// work; then tasks that have waited longer than starveAfter first (oldest
+// first), then higher priority first; within a priority, the source that
+// has had the least machine time lately (divided by its share) goes next,
+// so no one kind of work takes over; then oldest first.
+func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share map[string]float64, background map[string]bool, now time.Time) {
 	load := func(t *queue.Task) float64 {
 		s := queue.SourceOf(t)
 		w := share[s]
@@ -725,6 +721,9 @@ func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share ma
 	starved := func(t *queue.Task) bool { return now.Sub(waitedSince(t)) >= starveAfter }
 	sort.SliceStable(waiting, func(i, j int) bool {
 		a, b := waiting[i], waiting[j]
+		if ba, bb := background[queue.SourceOf(a)], background[queue.SourceOf(b)]; ba != bb {
+			return bb
+		}
 		if sa, sb := starved(a), starved(b); sa != sb {
 			return sa
 		} else if sa {
@@ -742,8 +741,9 @@ func orderWaiting(waiting []*queue.Task, used map[string]time.Duration, share ma
 
 func (w *Worker) enqueueStanding(cfg config.Config, tasks []*queue.Task) int {
 	added := 0
+	focus := ActiveFocus(cfg, tasks, time.Now())
 	for _, o := range cfg.Orders() {
-		if !o.Enabled || o.Name == "" {
+		if !o.Enabled || o.Name == "" || (focus != nil && !slices.Contains(focus, o.Name)) {
 			continue
 		}
 		group := "standing:" + o.Name

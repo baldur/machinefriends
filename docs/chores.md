@@ -34,6 +34,8 @@ Hand it to the worker with one command:
 machinefriends chore add ~/code/my-chores/folder-labels
 machinefriends chore list                 # name, schedule, goal, and any problem reading it
 machinefriends chore off folder-labels    # or on, or remove (the project stays)
+machinefriends chore set folder-labels share=2   # how it shares the Mac (worklist.md)
+machinefriends focus folder-labels --until done  # only this order runs until its goal is reached
 machinefriends status                     # each chore's progress and last run
 ```
 
@@ -121,7 +123,9 @@ be used.
 Ticks get `MF_SOURCE` and `MF_PRIORITY`, and tasks they submit inherit both,
 so a chore's model work has the chore's priority and counts toward its fair
 share of the Mac (see [worklist.md](worklist.md)): a chore with a big
-backlog can't crowd out everything else.
+backlog can't crowd out everything else. A chore with a defined end
+(it reports `remaining`) gets a time-left estimate in `status`, and with
+`share=auto` its share follows the machine time it still needs.
 
 ## Rules every chore should follow
 

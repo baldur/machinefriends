@@ -67,7 +67,25 @@ func InboxText(items []worker.InboxItem) string {
 	return inboxText(items, termWidth())
 }
 
+// inboxColors: a colour per kind of item, for its heading.
+var inboxColors = map[string]string{
+	worker.InboxQuestion: ui.ColorYellow,
+	worker.InboxReview:   ui.ColorPurple,
+	worker.InboxBlocked:  ui.ColorRed,
+	worker.InboxFailing:  ui.ColorRed,
+	worker.InboxDecided:  ui.ColorBlue,
+	worker.InboxApplied:  ui.ColorGreen,
+}
+
+// inboxText is the inbox, one block per item:
+//
+//	Failing  1
+//
+//	  ✗ gdrive  gdrive · Dec 18 · 1219-064628-5bba
+//	    failed 4 times in a row since Dec 18 18:40: exit status 1
+//	    → machinefriends show 1219-064628-5bba --log
 func inboxText(items []worker.InboxItem, width int) string {
+	w := min(width, 110)
 	var b strings.Builder
 	count := map[string]int{}
 	waiting := 0
@@ -78,7 +96,7 @@ func inboxText(items []worker.InboxItem, width int) string {
 		}
 	}
 	if waiting == 0 {
-		b.WriteString(ui.ColorDim + "nothing needs you" + ui.ColorReset + "\n")
+		b.WriteString(ui.ColorGreen + "✓" + ui.ColorReset + " nothing needs you\n")
 	}
 	kind := ""
 	for _, it := range items {
@@ -91,7 +109,12 @@ func inboxText(items []worker.InboxItem, width int) string {
 			if b.Len() > 0 {
 				b.WriteString("\n")
 			}
-			b.WriteString(heading(inboxHeadings[kind], count[kind], note))
+			b.WriteString(inboxColors[kind] + ui.ColorBold + inboxHeadings[kind] + ui.ColorReset)
+			extra := fmt.Sprint(count[kind])
+			if note != "" {
+				extra += " · " + note
+			}
+			b.WriteString("  " + dim(extra) + "\n")
 		}
 		title, project := it.Title, ""
 		if it.Task != nil {
@@ -105,11 +128,19 @@ func inboxText(items []worker.InboxItem, width int) string {
 		if it.Kind == worker.InboxDecided && it.Task != nil {
 			glyph = Glyph(it.Task.Status) // went ahead (✓, ✗) or cancelled (–)
 		}
-		b.WriteString(row(glyph, it.ID, When(it.Since), project, title, "", width) + "\n")
-		for _, l := range wrap(it.Detail, width-6, 3) {
-			b.WriteString("      " + l + "\n")
+		var meta []string
+		if project != "" && project != "." && project != title {
+			meta = append(meta, project)
 		}
-		b.WriteString("      " + ui.ColorDim + "→ " + it.Action + ui.ColorReset + "\n")
+		meta = append(meta, When(it.Since))
+		if it.ID != "" {
+			meta = append(meta, it.ID)
+		}
+		b.WriteString("\n  " + glyph + " " + ui.ColorBold + ui.TruncRunes(title, w-40) + ui.ColorReset + "  " + dim(strings.Join(meta, " · ")) + "\n")
+		for _, l := range wrap(it.Detail, w-6, 3) {
+			b.WriteString("    " + l + "\n")
+		}
+		b.WriteString("    " + ui.ColorCyan + "→ " + it.Action + ui.ColorReset + "\n")
 	}
 	return b.String()
 }
@@ -150,7 +181,11 @@ func inboxLine(tasks []*queue.Task) string {
 	if n == 0 {
 		return ui.ColorDim + "nothing needs you" + ui.ColorReset
 	}
-	return fmt.Sprintf("%s%s need you%s · machinefriends inbox", ui.ColorYellow, plural(n, "thing", "things"), ui.ColorReset)
+	verb := " needs you"
+	if n > 1 {
+		verb = " need you"
+	}
+	return fmt.Sprintf("%s%s%s%s%s", ui.ColorYellow, plural(n, "thing", "things"), verb, ui.ColorReset, dim(" · machinefriends inbox"))
 }
 
 // Revert undoes a change auto-apply committed, with a new commit.

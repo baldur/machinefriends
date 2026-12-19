@@ -59,9 +59,6 @@ func heading(name string, n int, note string) string {
 	return ui.ColorBold + name + ui.ColorReset + extra + "\n"
 }
 
-// label is the left column of a status line: "Worker    ".
-func label(name string) string { return fmt.Sprintf("%-10s", name) }
-
 // When is a time short enough for a listing: "13:14" today, "Dec 12"
 // this year, "2025-12-07" before.
 func When(t time.Time) string {

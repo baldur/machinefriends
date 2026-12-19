@@ -31,14 +31,32 @@ machinefriends inbox                  # everything that's waiting for you
 
 Inside the REPL the same commands exist as `/submit`, `/queue`, `/task`,
 `/cancel`, `/retry`, `/answer`, `/apply`, `/discard`, `/status`, `/spend`, and
-**ctrl-w** opens the worklist panel (the same view as `machinefriends queue`). The status bar always shows a summary
+**ctrl-w** opens the worklist panel (the same view as `machinefriends queue`).
+To read back, scroll with the mouse wheel (the column under the mouse, or
+the console or worklist when shown), **pgup**/**pgdn** or **shift-↑/↓**
+(every column), and **home**/**end** with nothing typed; a column scrolled
+back keeps its place while replies stream in and says how many lines are
+below. **f2** gives the mouse back to the terminal so you can select and
+copy text (f2 again to scroll). With `--resume` the earlier conversations
+are back in their columns. The status bar always shows a summary
 (`queue: 1 running · 2 queued`).
 
 `status`, `queue` and `inbox` share one look: a symbol per state (▶ running,
 ○ queued, ? question, ◆ to review, ■ blocked, ✓ done, ✗ failed, – cancelled),
 times as `13:14` for today and `Dec 12` before (`show` has the full time),
 and the same columns for every task: ID, when, project, title and what it
-says.
+says. `status` gives each running standing order a block of its own (how
+its last run went, a progress bar with what's left and about how long it
+will take, its machine time against its aim, what its last run said) and
+lists the ones held by a focus or off in a line; the inbox gives each item
+its title, what it's about and the command that deals with it.
+
+Colours are on in a terminal and off when the output goes to a file or a
+pipe; `NO_COLOR=1` turns them off and `CLICOLOR_FORCE=1` keeps them.
+Programs read `status --json`, `chore list --json` and `inbox --json`
+instead (only `inbox --json` and the commands in
+[clients.md](clients.md) are part of the client contract; the others may
+gain or rename fields).
 
 ## What a task goes through
 
@@ -537,6 +555,49 @@ more than 6 hours for its turn goes ahead of everything that hasn't (oldest
 first), so a busy higher-priority chore can't keep lower-priority work
 waiting for weeks. `status` lists each source's machine time over the last
 day.
+
+How the standing orders share the Mac is set per order with `chore set`,
+which writes an override into the order's entry in `config.json` (the
+chore's own manifest is left alone; `KEY=` removes the override):
+
+```sh
+machinefriends chore set s3-vault share=3     # three times the time of an order with share 1
+machinefriends chore set s3-vault share=auto  # follow the machine time it still needs
+machinefriends chore set nightly background   # only when no other work wants the machine
+machinefriends chore set gmail every=120      # or at=05:00; priority=N is still there
+```
+
+`chore list` shows each order's share as its part of the orders' time
+(`share 3 → 50% of the orders' time`) and which values are set in
+`config.json`; `status` shows the last day's actual part next to the aim
+(`17%→50%`). **Background** orders' tasks (their ticks and the batches they
+submit) go after all other waiting work, whatever their priority and
+however long they waited.
+
+**Time left.** An order that reports `remaining` gets a rate: how much its
+remaining work went down over the last 3 days, per hour of machine time
+its source used meanwhile. `status` shows the time left at that rate and
+its share (`12,600 items · 34% · ~11d`). An order whose remaining work
+goes up again and again (new mail keeps coming) never ends, so it gets no
+estimate. With `share=auto`, such orders with an end share out the weight
+they would have had (1 each) in proportion to the machine time each still
+needs, so they finish at about the same time; one without an estimate yet
+keeps 1, and when one finishes the others get its time.
+
+**Focus.** To have only some standing orders run for a while:
+
+```sh
+machinefriends focus s3-vault gdrive            # until you end it
+machinefriends focus s3-vault --until done      # each leaves the focus when its goal is reached
+machinefriends focus s3-vault --for 8h          # or 2d
+machinefriends focus off
+```
+
+Other orders queue nothing and their waiting tasks are held ("held: focus
+on s3-vault"); tasks you submit and other programs' work run as usual. It
+is kept in `config.json` (`"focus": {"orders": [...], "until": "done"}`),
+shown at the top of `status`' standing orders, and ends by itself when its
+time is up or, with `--until done`, when every order in it is done.
 
 ## Data tasks: files, images and per-item results
 
