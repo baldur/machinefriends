@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,7 @@ var Subcommands = map[string]func(args []string) error{
 	"wait":         Wait,
 	"cancel":       Cancel,
 	"retry":        Retry,
+	"ok":           OKCmd,
 	"answer":       Answer,
 	"apply":        Apply,
 	"discard":      Discard,
@@ -59,6 +61,9 @@ const QueueHelp = `work queue:
       --priority N       higher runs first (default 0)
       --local-only       never send this task to a cloud model
       --cloud-ok         may use cloud models even if the project says no
+      --ok USD           may spend up to USD of its own on cloud models, apart from
+                         the daily budget, and uses them rather than wait (implies
+                         --cloud-ok); write --ok 5, as the shell eats $5
       --model NAME       pin a model (a name from config.json, or a model id)
       --compare A,B      send the same task to several models, one task each
       --kind KIND        agent (default: changes code), chat (an answer),
@@ -91,7 +96,9 @@ const QueueHelp = `work queue:
   machinefriends calibration             how well verdicts and confidence matched
                                          those decisions, per confidence and model
   machinefriends cancel ID               stop a task
-  machinefriends retry ID [--stronger|--strength N]  run it again, optionally with a stronger model
+  machinefriends retry ID [--stronger|--strength N|--ok USD]  run it again, optionally with a stronger model
+  machinefriends ok ID USD               let a task spend up to USD of its own on cloud models,
+                                         apart from the daily budget (ok ID 0 takes it back)
   machinefriends answer ID "text"        answer a task's question and queue it again
   machinefriends apply ID                apply a reviewed task's changes to the project (uncommitted);
                                          for a data task, run the project's "apply" command on its results
@@ -137,7 +144,7 @@ func Submit(args []string) error {
 	var words []string
 	needsValue := map[string]bool{"--project": true, "--title": true, "--priority": true, "--model": true,
 		"--compare": true, "--kind": true, "--after": true, "--rigor": true, "--set": true, "--timeout": true,
-		"--input": true, "--schema": true}
+		"--input": true, "--schema": true, "--ok": true}
 	var inputs []string
 	wait, asJSON, timeout := false, false, time.Duration(0)
 	priorityGiven := false
@@ -164,6 +171,12 @@ func Submit(args []string) error {
 			t.Cloud = "never"
 		case "--cloud-ok":
 			t.Cloud = "allow"
+		case "--ok":
+			usd, err := parseUSD(next())
+			if err != nil {
+				return err
+			}
+			t.CloudOKUSD = usd
 		case "--model":
 			t.Model = next()
 		case "--compare":
@@ -259,6 +272,9 @@ func Submit(args []string) error {
 	}
 	if prompt == "" {
 		return errors.New("what should be done? give the task as an argument or on stdin")
+	}
+	if t.CloudOKUSD > 0 && (t.Cloud == "never" || t.Kind == queue.KindCommand) {
+		return errors.New("--ok is money for cloud models; this task can't use them (local-only, or a command)")
 	}
 	t.Prompt, t.Project = prompt, abs
 	if t.Model == "" {
@@ -448,6 +464,14 @@ func describeTask(t *queue.Task) string {
 	fmt.Fprintf(&b, "%s%s%s  %s%s%s\n", ui.ColorBold, t.Title, ui.ColorReset, statusColor(t.Status), t.Status, ui.ColorReset)
 	fmt.Fprintf(&b, "  id %s · %s · project %s · priority %d\n", t.ID, t.Kind, t.Project, t.Priority)
 	fmt.Fprintf(&b, "  created %s (%s ago) · last changed %s\n", Stamp(t.Created), age(t.Created), Stamp(t.Updated))
+	if id, usd := queue.AllowanceOf(t); usd > 0 {
+		whose := ""
+		if id != t.ID {
+			whose = " (" + id + "'s)"
+		}
+		fmt.Fprintf(&b, "  cloud allowance%s: %s spent of %s, apart from the daily budget\n", whose,
+			money(llm.AllowanceSpent(id)), money(usd))
+	}
 	if t.Note != "" {
 		fmt.Fprintf(&b, "  note: %s\n", t.Note)
 	}
@@ -542,11 +566,21 @@ func Retry(args []string) error {
 	if t.Kind == queue.KindLease {
 		return errors.New("a lease belongs to the program that asked for it; it can't be retried")
 	}
-	stronger, strength := false, 0
+	stronger, strength, allowance := false, 0, -1.0
 	for i := 1; i < len(args); i++ {
 		switch args[i] {
 		case "--stronger":
 			stronger = true
+		case "--ok":
+			if i+1 >= len(args) {
+				return errors.New("--ok needs an amount in dollars, e.g. --ok 5")
+			}
+			usd, err := parseUSD(args[i+1])
+			if err != nil {
+				return err
+			}
+			allowance = usd
+			i++
 		case "--strength":
 			if i+1 >= len(args) {
 				return errors.New("--strength needs a number")
@@ -561,14 +595,100 @@ func Retry(args []string) error {
 			return fmt.Errorf("unknown option %s", args[i])
 		}
 	}
+	if allowance >= 0 {
+		if err := checkAllowance(t, allowance); err != nil {
+			return err
+		}
+	}
 	t, err = retryTask(t, stronger)
 	if err == nil && strength > 0 {
 		t, err = queue.Update(t.ID, func(t *queue.Task) error { t.MinStrength, t.Assessed = strength, false; return nil })
 	}
+	if err == nil && allowance >= 0 {
+		t, err = setAllowance(t.ID, allowance)
+	}
 	if err == nil {
 		ui.Say("queued %s again (needs strength %d)\n", t.ID, max(1, t.MinStrength))
+		if allowance > 0 {
+			ui.Say("%s\n", allowanceLine(t))
+		}
 	}
 	return err
+}
+
+// OKCmd: machinefriends ok ID USD. A task may spend up to USD of its own on
+// cloud models, apart from the daily budget, and uses them rather than wait
+// for the local model. The amount is the whole allowance, what it already
+// spent included; 0 takes it back.
+func OKCmd(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: machinefriends ok ID USD   (e.g. ok 1221-0632 5; 0 takes it back)")
+	}
+	t, err := queue.Find(args[0])
+	if err != nil {
+		return err
+	}
+	usd, err := parseUSD(args[1])
+	if err != nil {
+		return err
+	}
+	if err := checkAllowance(t, usd); err != nil {
+		return err
+	}
+	if t, err = setAllowance(t.ID, usd); err != nil {
+		return err
+	}
+	if usd == 0 {
+		ui.Say("%s has no allowance of its own now: it uses the daily budget like other work\n", t.ID)
+		return nil
+	}
+	ui.Say("%s\n", allowanceLine(t))
+	switch t.Status {
+	case queue.StatusDone, queue.StatusFailed, queue.StatusCancelled, queue.StatusReview:
+		ui.Say("%sit is %s: machinefriends retry %s to run it again%s\n", ui.ColorDim, t.Status, t.ID, ui.ColorReset)
+	}
+	return nil
+}
+
+func checkAllowance(t *queue.Task, usd float64) error {
+	switch {
+	case usd == 0:
+		return nil
+	case t.Kind == queue.KindCommand || t.Kind == queue.KindLease:
+		return errors.New("an allowance is money for cloud models; a command or a lease doesn't use them")
+	case t.Cloud == "never":
+		return errors.New("this task is local-only: it never uses cloud models, so an allowance wouldn't help")
+	}
+	return nil
+}
+
+func setAllowance(id string, usd float64) (*queue.Task, error) {
+	return queue.Update(id, func(t *queue.Task) error {
+		t.CloudOKUSD = usd
+		if usd > 0 {
+			t.CloudAfter = time.Time{} // a daily budget reached earlier no longer holds it back
+		}
+		return nil
+	})
+}
+
+func allowanceLine(t *queue.Task) string {
+	id, usd := queue.AllowanceOf(t)
+	return fmt.Sprintf("%s may spend up to %s of its own on cloud models (%s spent so far), apart from the daily budget; it uses them rather than wait",
+		t.ID, money(usd), money(llm.AllowanceSpent(id)))
+}
+
+// parseUSD reads an amount in dollars: 5, 2.50 or $5 (when quoted: the
+// shell turns an unquoted $5 into nothing).
+func parseUSD(s string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(s), "$"), 64)
+	if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		if s == "" || strings.HasPrefix(s, "-") {
+			return 0, errors.New("needs an amount in dollars, e.g. 5 (without the $: the shell turns $5 into nothing)")
+		}
+		return 0, fmt.Errorf("%q isn't an amount in dollars; write e.g. 5 or 2.50 (an unquoted $5 is turned into nothing by the shell)", s)
+	}
+	return v, nil
 }
 
 func retryTask(t *queue.Task, stronger bool) (*queue.Task, error) {

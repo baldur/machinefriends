@@ -97,7 +97,7 @@ func BuildCapabilities(cfg config.Config, st WorkerState, alive bool, lastFree t
 		Features:       []string{"lease", "wait", "local_only", "after", "priority", "source"},
 		MaxStrength:    map[string]int{"local": 0, "any": 0},
 		Privacy:        PrivacyCaps{LocalOnlyEnforced: true, LocalOnlyFlag: "--local-only", NetworkListener: false},
-		Cloud:          CloudCaps{BudgetUSD: cfg.Bedrock.DailyBudgetUSD, SpentUSDToday: llm.SpentToday()},
+		Cloud:          CloudCaps{BudgetUSD: cfg.Bedrock.DailyBudgetUSD, SpentUSDToday: llm.DailySpent()},
 		Limits: LimitCaps{TaskMinutes: cfg.Worker.TaskMinutes, MaxInputBytes: queue.MaxInputBytes, MaxItemChars: maxItemChars,
 			MaxWholeChars: maxWholeChars, MaxWholeImages: maxWholeImgs, ImageMaxSide: imageMaxSide},
 		Memory: MemoryCaps{TotalBytes: sysInt("hw.memsize"), FreeBytes: freeMemory()},

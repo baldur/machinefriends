@@ -157,3 +157,32 @@ func TestBedrockDropsSettingsAModelRefuses(t *testing.T) {
 		t.Errorf("later calls should leave temperature out straight away: %d calls, %v", len(f.calls), err)
 	}
 }
+
+func TestATaskPaysFromItsOwnAllowance(t *testing.T) {
+	cfg := testHome(t)
+	f := useFakeBedrock(t, "ok")
+	req := ChatRequest{Model: "bedrock:qwen.qwen3-coder-30b-a3b-v1:0", Messages: []Message{{Role: "user", Content: "hello"}},
+		Options: map[string]any{"num_predict": 100}}
+	one := 1000*0.18/1e6 + 500*0.70/1e6 // what the fake's reply costs
+	cfg.Bedrock.DailyBudgetUSD = 0      // the day's money is gone
+	config.Save(cfg)
+	defer func() { CurrentAllowanceID, CurrentAllowanceUSD = "", 0 }()
+
+	CurrentAllowanceID, CurrentAllowanceUSD = "t1", one*1.01
+	if _, _, err := Complete(context.Background(), req, nil); err != nil {
+		t.Fatalf("its allowance pays, whatever the daily budget: %v", err)
+	}
+	if AllowanceSpent("t1") < one*0.99 || DailySpent() != 0 || SpentToday() < one*0.99 {
+		t.Errorf("allowance %v, daily %v, all %v", AllowanceSpent("t1"), DailySpent(), SpentToday())
+	}
+	if _, _, err := Complete(context.Background(), req, nil); !errors.Is(err, ErrBudget) || !strings.Contains(err.Error(), "this task's") {
+		t.Errorf("the allowance runs out: %v", err)
+	}
+	CurrentAllowanceID, CurrentAllowanceUSD = "", 0
+	if _, _, err := Complete(context.Background(), req, nil); !errors.Is(err, ErrBudget) {
+		t.Errorf("other work still has no budget: %v", err)
+	}
+	if len(f.calls) != 1 {
+		t.Errorf("refused calls never reach Bedrock: %d calls", len(f.calls))
+	}
+}

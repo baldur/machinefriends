@@ -156,7 +156,7 @@ func RunWorker(once bool) error {
 
 func (w *Worker) saveState(cfg config.Config, m MachineState) {
 	st := WorkerState{PID: os.Getpid(), Started: w.started, Heartbeat: time.Now(), Machine: m,
-		SpentToday: llm.SpentToday(), Budget: cfg.Bedrock.DailyBudgetUSD}
+		SpentToday: llm.DailySpent(), Budget: cfg.Bedrock.DailyBudgetUSD}
 	for id := range w.Running {
 		st.Running = append(st.Running, id)
 	}
@@ -348,7 +348,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 			local++
 		}
 	}
-	spent := llm.SpentToday()
+	spent := llm.DailySpent()
 	started := 0
 	for i, t := range waiting {
 		depth := len(waiting) - i // tasks waiting, this one included
@@ -433,6 +433,16 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 
 	cloudOK := queue.CloudAllowed(t, cfg) && !time.Now().Before(t.CloudAfter)
 	budgetLeft := spent < cfg.Bedrock.DailyBudgetUSD*0.95
+	// A task with its own allowance (submit --ok) pays from it instead, and
+	// doesn't wait for the local model: it was asked for quickly.
+	allowanceID, allowance := queue.AllowanceOf(t)
+	if allowance > 0 {
+		budgetLeft = llm.AllowanceSpent(allowanceID) < allowance*0.95
+	}
+	budgetNote := "today's budget is spent"
+	if allowance > 0 {
+		budgetNote = fmt.Sprintf("its $%.2f allowance is spent", allowance)
+	}
 	minS := max(1, t.MinStrength)
 
 	// Each stage has its own needs. Understanding may need a stronger model
@@ -544,7 +554,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 		since = a.Ended
 	}
 	waited := time.Since(since)
-	overflow := depth >= max(cfg.Overflow.QueueDepth, 1) || waited.Minutes() >= cfg.Overflow.MaxWaitMinutes
+	overflow := allowance > 0 || depth >= max(cfg.Overflow.QueueDepth, 1) || waited.Minutes() >= cfg.Overflow.MaxWaitMinutes
 	needCloud := len(locals) == 0
 
 	if len(clouds) > 0 && cloudOK && budgetLeft && cloudFree && (needCloud || overflow) {
@@ -564,7 +574,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	case needCloud && !cloudOK:
 		return nil, queue.StatusBlocked, fmt.Sprintf("needs strength %d, which only cloud models have, and this task is local-only", minS)
 	case needCloud && !budgetLeft:
-		return nil, queue.StatusQueued, fmt.Sprintf("waiting: needs a cloud model (strength %d) but today's budget is spent", minS)
+		return nil, queue.StatusQueued, fmt.Sprintf("waiting: needs a cloud model (strength %d) but %s", minS, budgetNote)
 	case needCloud:
 		return nil, queue.StatusQueued, "waiting for a free cloud slot"
 	case !localFree && !m.Busy:
@@ -575,7 +585,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	case !cloudOK:
 		note += " (local-only task)"
 	case !budgetLeft:
-		note += " (cloud budget spent for today)"
+		note += " (cloud: " + budgetNote + ")"
 	case len(clouds) > 0:
 		note += fmt.Sprintf(" (goes to the cloud when %d tasks wait or after %.0f min)", cfg.Overflow.QueueDepth, cfg.Overflow.MaxWaitMinutes)
 	}

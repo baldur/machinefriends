@@ -64,8 +64,9 @@ func bedrockClient(ctx context.Context, region string) (bedrockAPI, error) {
 	return c, nil
 }
 
-// ErrBudget means a cloud call would go over the daily budget.
-var ErrBudget = errors.New("daily cloud budget reached")
+// ErrBudget means a cloud call would go over the daily budget, or over the
+// allowance of the task making it.
+var ErrBudget = errors.New("cloud budget reached")
 
 func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Message, Stats, error) {
 	cfg, err := config.Load()
@@ -104,7 +105,13 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 		inEstimate += EstimateTokens(m)
 	}
 	worst := price.Cost(inEstimate, maxTokens)
-	if spent := SpentToday(); spent+worst > cfg.Bedrock.DailyBudgetUSD {
+	if CurrentAllowanceID != "" {
+		// A task with its own allowance pays from it, not from the day's budget.
+		if spent := AllowanceSpent(CurrentAllowanceID); spent+worst > CurrentAllowanceUSD {
+			return Message{}, Stats{}, fmt.Errorf("%w: $%.2f of this task's $%.2f spent, this call could cost up to $%.3f",
+				ErrBudget, spent, CurrentAllowanceUSD, worst)
+		}
+	} else if spent := DailySpent(); spent+worst > cfg.Bedrock.DailyBudgetUSD {
 		return Message{}, Stats{}, fmt.Errorf("%w: $%.2f of $%.2f spent today, this call could cost up to $%.3f",
 			ErrBudget, spent, cfg.Bedrock.DailyBudgetUSD, worst)
 	}
@@ -263,12 +270,24 @@ type spendEntry struct {
 	Out    int       `json:"out"`
 	Cost   float64   `json:"cost"`
 	TaskID string    `json:"task,omitempty"`
+	// Allowance is the task whose own allowance paid for the call (a task
+	// submitted with --ok, or the task it is part of); such spend is apart
+	// from the daily budget.
+	Allowance string `json:"allowance,omitempty"`
 }
 
 func spendPath() string { return filepath.Join(config.Home(), "spend.jsonl") }
 
 // CurrentTaskID is set in a task process so spend is attributed to the task.
 var CurrentTaskID string
+
+// CurrentAllowanceID and CurrentAllowanceUSD are set in a task process whose
+// task may spend its own money on cloud models (machinefriends submit --ok):
+// the task that holds the allowance, and how much it is.
+var (
+	CurrentAllowanceID  string
+	CurrentAllowanceUSD float64
+)
 
 func recordSpend(model string, in, out int, cost float64) {
 	os.MkdirAll(config.Home(), 0755)
@@ -279,7 +298,7 @@ func recordSpend(model string, in, out int, cost float64) {
 	defer f.Close()
 	syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	b, _ := json.Marshal(spendEntry{time.Now(), model, in, out, cost, CurrentTaskID})
+	b, _ := json.Marshal(spendEntry{time.Now(), model, in, out, cost, CurrentTaskID, CurrentAllowanceID})
 	f.Write(append(b, '\n'))
 }
 
@@ -306,9 +325,47 @@ func StartOfDay() time.Time {
 	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 }
 
+// SpentToday is everything spent on cloud models today, allowances included.
 func SpentToday() float64 {
 	total, _ := SpendSince(StartOfDay())
 	return total
+}
+
+// DailySpent is what today's spend took from the daily budget: everything
+// except what tasks paid from their own allowances.
+func DailySpent() float64 {
+	total := 0.0
+	start := StartOfDay()
+	eachSpend(func(e spendEntry) {
+		if e.Allowance == "" && !e.Time.Before(start) {
+			total += e.Cost
+		}
+	})
+	return total
+}
+
+// AllowanceSpent is what has been spent from one task's allowance, ever.
+func AllowanceSpent(id string) float64 {
+	total := 0.0
+	eachSpend(func(e spendEntry) {
+		if e.Allowance == id {
+			total += e.Cost
+		}
+	})
+	return total
+}
+
+func eachSpend(f func(spendEntry)) {
+	data, err := os.ReadFile(spendPath())
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		var e spendEntry
+		if json.Unmarshal([]byte(line), &e) == nil {
+			f(e)
+		}
+	}
 }
 
 // Some models refuse sampling settings (reasoning models such as Amazon Ergo

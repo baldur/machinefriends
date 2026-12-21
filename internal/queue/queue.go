@@ -137,8 +137,9 @@ type Task struct {
 	Progress    Progress  `json:"progress"`
 	Result      string    `json:"result,omitempty"`
 	Branch      string    `json:"branch,omitempty"`
-	Base        string    `json:"base,omitempty"`        // commit the branch started from
-	CloudAfter  time.Time `json:"cloud_after,omitempty"` // no cloud models before this (budget reached)
+	Base        string    `json:"base,omitempty"`         // commit the branch started from
+	CloudAfter  time.Time `json:"cloud_after,omitempty"`  // no cloud models before this (budget reached)
+	CloudOKUSD  float64   `json:"cloud_ok_usd,omitempty"` // its own allowance for cloud models, apart from the daily budget (submit --ok)
 
 	// The pipeline (see the Stage constants).
 	Stage         string                    `json:"stage,omitempty"`
@@ -510,13 +511,38 @@ func LoadProjectConfig(dir string) ProjectConfig {
 	return pc
 }
 
+// AllowanceOf finds the allowance a task may spend on cloud models apart
+// from the daily budget: its own, or that of the task it is part of. id is
+// the task that holds it; usd is 0 when there is none.
+func AllowanceOf(t *Task) (id string, usd float64) {
+	for n := 0; t != nil && n < 10; n++ {
+		if t.CloudOKUSD > 0 {
+			return t.ID, t.CloudOKUSD
+		}
+		if t.Parent == "" {
+			break
+		}
+		p, err := Read(t.Parent)
+		if err != nil {
+			break
+		}
+		t = p
+	}
+	return "", 0
+}
+
 // CloudAllowed decides whether a task may run on a cloud model: the task's
-// own setting wins, then the project's, then the global default.
+// own setting wins, then an allowance (submit --ok, which says yes), then
+// the project's setting, then the global default.
 func CloudAllowed(t *Task, cfg config.Config) bool {
 	if t.Kind == KindCommand {
 		return false
 	}
-	for _, v := range []string{t.Cloud, LoadProjectConfig(t.Project).Cloud, cfg.DefaultCloud} {
+	allowance := ""
+	if _, usd := AllowanceOf(t); usd > 0 {
+		allowance = "allow"
+	}
+	for _, v := range []string{t.Cloud, allowance, LoadProjectConfig(t.Project).Cloud, cfg.DefaultCloud} {
 		switch v {
 		case "never", "local", "local-only":
 			return false

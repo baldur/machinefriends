@@ -352,6 +352,25 @@ the worst case (whole prompt + longest allowed reply) is checked against what
 was spent today; every call is recorded in `~/.machinefriends/spend.jsonl`.
 `machinefriends spend` shows the totals.
 
+**When you want something done quickly**, give that task its own money:
+
+```
+machinefriends submit --ok 5 "..."     # up to $5 of its own
+machinefriends ok 1221-0632 5          # a task already queued
+machinefriends retry 1221-0632 --ok 5  # run it again with $5
+machinefriends ok 1221-0632 0          # take it back
+```
+
+A task with an allowance pays for its cloud calls from it, not from the day's
+budget, so it can go past the daily limit while other work keeps the day's
+money. It uses a cloud model as soon as it would otherwise wait (machine busy,
+local model taken), and its parts share the allowance. The amount is the
+whole allowance, what it already spent included; once it is spent the task
+carries on locally. It implies `--cloud-ok`, but a task or project that is
+local-only stays local. Write `--ok 5`, not `--ok $5`: the shell turns an
+unquoted `$5` into nothing. `show ID` shows what it spent; `status` shows
+allowances' spending next to the day's budget.
+
 ## Privacy and safety
 
 - **Cloud use**: allowed by default (`default_cloud: "allow"`). Keep a task on

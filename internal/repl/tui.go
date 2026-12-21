@@ -358,7 +358,7 @@ func loadQueue() queueMsg {
 			color, st.Machine, ui.ColorReset, llm.FormatUSD(st.SpentToday), llm.FormatUSD(st.Budget))
 	} else {
 		fmt.Fprintf(&b, "worker %snot running%s (start it in a terminal: machinefriends worker) · cloud %s of %s today\n",
-			ui.ColorYellow, ui.ColorReset, llm.FormatUSD(llm.SpentToday()), llm.FormatUSD(cfg.Bedrock.DailyBudgetUSD))
+			ui.ColorYellow, ui.ColorReset, llm.FormatUSD(llm.DailySpent()), llm.FormatUSD(cfg.Bedrock.DailyBudgetUSD))
 	}
 	b.WriteString(ui.ColorDim + "/submit TASK queues work for this project · /task ID details · /cancel /retry /answer /apply /discard" + ui.ColorReset + "\n\n")
 	counts := map[string]int{}

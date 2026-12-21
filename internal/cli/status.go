@@ -54,12 +54,16 @@ func StatusText() string {
 	} else {
 		fmt.Fprintf(&b, "%s%s%s\n", label("Machine"), dot(ui.ColorGreen), m)
 	}
-	spent, budget := llm.SpentToday(), cfg.Bedrock.DailyBudgetUSD
+	spent, budget := llm.DailySpent(), cfg.Bedrock.DailyBudgetUSD
 	cloud := money(spent)
 	if budget > 0 && spent >= budget*0.8 {
 		cloud = ui.ColorYellow + cloud + ui.ColorReset
 	}
-	fmt.Fprintf(&b, "%s%s%s\n", label("Cloud"), cloud, dim(" of "+money(budget)+" today"))
+	extra := ""
+	if a := llm.SpentToday() - spent; a >= 0.005 {
+		extra = " · " + money(a) + " more from tasks' own allowances"
+	}
+	fmt.Fprintf(&b, "%s%s%s\n", label("Cloud"), cloud, dim(" of "+money(budget)+" today"+extra))
 	tasks, _ := queue.List()
 	b.WriteString(label("Queue") + queueCounts(tasks, now) + "\n")
 	b.WriteString(label("Inbox") + inboxLine(tasks) + "\n")
@@ -443,10 +447,11 @@ func statusReport() any {
 		workerJSON["since"], workerJSON["tasks_running"] = st.Started, len(st.Running)
 	}
 	return map[string]any{
-		"version":               config.Version,
-		"worker":                workerJSON,
-		"machine":               map[string]any{"busy": m.Busy, "state": m.String()},
-		"cloud":                 map[string]any{"spent_today_usd": llm.SpentToday(), "daily_budget_usd": cfg.Bedrock.DailyBudgetUSD},
+		"version": config.Version,
+		"worker":  workerJSON,
+		"machine": map[string]any{"busy": m.Busy, "state": m.String()},
+		"cloud": map[string]any{"spent_today_usd": llm.DailySpent(), "daily_budget_usd": cfg.Bedrock.DailyBudgetUSD,
+			"allowances_spent_today_usd": llm.SpentToday() - llm.DailySpent()},
 		"queue_24h":             counts,
 		"inbox_waiting":         waiting,
 		"focus":                 f,
