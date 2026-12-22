@@ -129,7 +129,7 @@ func TestScrollingBackThroughAConversation(t *testing.T) {
 	}
 
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyF2})
-	if m.mouse || cmd == nil || !strings.Contains(ui.StripANSI(m.statusBar()), "f2 wheel scrolls") {
+	if m.mouse || cmd == nil || !strings.Contains(ui.StripANSI(m.statusBar()), "f2") {
 		t.Error("f2 hands the mouse back to the terminal for selecting text")
 	}
 }
@@ -216,5 +216,82 @@ func TestOneWindowOrSideBySide(t *testing.T) {
 	again := session.NewSession(agent.NewAgent("model-a", 8000))
 	if err := again.Load(sess.Slots[0]); err != nil || again.View != "single" {
 		t.Errorf("resumed: %v %q", err, again.View)
+	}
+}
+
+func TestALongMessageWrapsAndTheBoxGrows(t *testing.T) {
+	t.Chdir(t.TempDir())
+	testkit.UseCapture(t)
+	m := newTUIModel(session.NewSession(agent.NewAgent("model-a", 8000)))
+	m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
+	long := strings.Repeat("word ", 20) + "END"
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(long)})
+	view := ui.StripANSI(m.View())
+	if m.input.Height() < 3 || !strings.Contains(view, "END") || !strings.Contains(view, "› word") {
+		t.Errorf("the message wraps and the box grows (%d lines):\n%s", m.input.Height(), view)
+	}
+	if lines := strings.Split(view, "\n"); len(lines) != 20 {
+		t.Errorf("the screen still fits: %d lines", len(lines))
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("second line")})
+	if !strings.Contains(m.input.Value(), "END\nsecond line") {
+		t.Errorf("alt-enter starts a new line: %q", m.input.Value())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a\nb"), Paste: true})
+	if !strings.Contains(m.input.Value(), "linea\nb") {
+		t.Errorf("a paste keeps its lines: %q", m.input.Value())
+	}
+}
+
+func TestDraggingInAColumnCopiesWhatWasWritten(t *testing.T) {
+	t.Chdir(t.TempDir())
+	testkit.UseCapture(t)
+	var got string
+	orig := copyText
+	copyText = func(s string) error { got = s; return nil }
+	t.Cleanup(func() { copyText = orig })
+	sess := session.NewSession(agent.NewAgent("model-a", 8000))
+	sess.AddSlot("hot", "model-b", sess.Slots[0], nil)
+	m := newTUIModel(sess)
+	m.Update(tea.WindowSizeMsg{Width: 61, Height: 24}) // two columns of 30
+	m.Update(slotBeginMsg{"main", "", "q"})
+	m.Update(slotTextMsg{"main", "The quick brown fox jumps over the lazy dog and keeps running far away.\nSecond line.\n"})
+	m.Update(slotTextMsg{"hot", "the other column\n"})
+
+	// Find the rows on screen: the reply starts after "you: q" and a blank line.
+	view := strings.Split(ui.StripANSI(m.View()), "\n")
+	first := -1
+	for i, l := range view {
+		if strings.HasPrefix(l, "The quick") {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		t.Fatalf("the reply is on screen:\n%s", strings.Join(view, "\n"))
+	}
+	press := func(a tea.MouseAction, x, y int) {
+		m.Update(tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: a})
+	}
+	// From "quick" on the first row to the end of "Second line."
+	press(tea.MouseActionPress, 4, first)
+	press(tea.MouseActionMotion, 10, first+3)
+	if !strings.Contains(m.View(), "\x1b[7m") {
+		t.Error("the selection shows while dragging")
+	}
+	press(tea.MouseActionRelease, 11, first+3)
+	want := "quick brown fox jumps over the lazy dog and keeps running far away.\nSecond line."
+	if got != want {
+		t.Errorf("wrapped rows are joined again, one column only:\n got %q\nwant %q", got, want)
+	}
+	if !strings.Contains(ui.StripANSI(m.statusBar()), "copied 2 lines") {
+		t.Errorf("the status bar says so: %s", ui.StripANSI(m.statusBar()))
+	}
+	got = ""
+	press(tea.MouseActionPress, 4, first)
+	press(tea.MouseActionRelease, 4, first)
+	if got != "" {
+		t.Error("a click copies nothing")
 	}
 }

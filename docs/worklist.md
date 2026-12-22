@@ -32,18 +32,41 @@ machinefriends inbox                  # everything that's waiting for you
 Inside the REPL the same commands exist as `/submit`, `/queue`, `/task`,
 `/cancel`, `/retry`, `/answer`, `/apply`, `/discard`, `/status`, `/spend`, and
 **ctrl-w** opens the worklist panel (the same view as `machinefriends queue`).
-To read back, scroll with the mouse wheel (the column under the mouse, or
+The message box wraps at the edge of the screen and grows with what you
+type (up to 8 lines); **enter** sends, **alt-enter** or **ctrl-j** starts a
+new line, and pasted text keeps its lines. To read back, scroll with the mouse wheel (the column under the mouse, or
 the console or worklist when shown), **pgup**/**pgdn** or **shift-↑/↓**
 (every column), and **home**/**end** with nothing typed; a column scrolled
 back keeps its place while replies stream in and says how many lines are
-below. To copy, `/copy` puts the last reply of the slot you talk to on the
+below. To copy, drag over text in a column: it is selected in that column
+only, and letting go copies it as written (lines the screen wrapped are
+joined again). `/copy` puts the last reply of the slot you talk to on the
 clipboard exactly as the model wrote it (`/copy hot`, `/copy 2` for the one
-before, `/copy all` for the whole conversation); or **f2** gives the mouse
-back to the terminal so you can select text yourself (f2 again to scroll).
+before, `/copy all` for the whole conversation); or **f2** hands the mouse to
+the terminal, for its own selection (f2 again to take it back).
 **f3** (or `/view single` and `/view split`) switches between all slots side
 by side and one window with the slot you talk to; there **f4** moves to the
 next slot. The choice is kept with the session. With `--resume` the earlier
-conversations are back in their columns. The status bar always shows a summary
+conversations are back in their columns.
+
+**Coding live with a model** (like opencode, but in its own worktree):
+`/mode main code` makes a slot a coding agent you talk to. Its first
+message makes a git worktree on branch `mf/code-…` from your last commit
+(uncommitted changes aren't in it); it reads, edits and runs commands there,
+in the same sandbox as queued tasks, and each read, edit and command shows
+in its column as it happens. Every turn that changes files is one commit on
+that branch. Nothing touches your working copy until you take it:
+
+```
+/changes     what it changed that you haven't applied yet
+/apply       copy that into your working tree (not committed)
+/undo        take back its last change
+/discard     throw the worktree and conversation away and start afresh
+```
+
+ctrl-c stops a turn (what it did so far is kept, and /undo takes it back).
+Use a model that is good at tool use, such as qwen3-coder; `--resume` picks
+the session up again. The status bar always shows a summary
 (`queue: 1 running · 2 queued`).
 
 `status`, `queue` and `inbox` share one look: a symbol per state (▶ running,

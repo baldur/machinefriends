@@ -6,8 +6,11 @@ MachineFriends is a background worker that keeps a Mac busy with queued
 work on local models (and optionally cloud ones), plus a REPL for trying
 models. Work that changes files is a queued task, done by the worker in a
 git worktree and left on a branch for review. In the REPL a session has
-slots; each slot (an Agent) is a model with its own settings, mode (chat or
-agent) and history. The REPL only talks: it never changes files.
+slots; each slot (an Agent) is a model with its own settings, mode (chat,
+guide, agent or code) and history. The REPL process never changes files: a
+code slot's turns run in a child process (machinefriends code-turn) in the
+slot's own worktree and sandbox, committed on its branch, and reach the
+working copy only through /apply.
 
 ## Layout
 
@@ -35,10 +38,12 @@ Packages, lowest first (a package only imports the ones above it):
   capabilities.go (what the installation offers; capabilities.json),
   autoapply.go (committing accepted changes, revert), inbox.go (what needs
   the person; notifications), summary.go (the daily summary), share.go (focus, background,
-  shares and the time a standing order has left), health.go
+  shares and the time a standing order has left), code.go (a REPL code
+  slot's turns: worktree, sandbox, a commit per turn), health.go
   (models on cooldown, broken models)
 - internal/session: slots, @targets, chat sends, shared transcript, queueing
-  agent-slot messages, guide mode (read-only tools, MachineFriends' docs),
+  agent-slot messages, code mode (code.go: running turns, /changes, /apply,
+  /undo, /discard), guide mode (read-only tools, MachineFriends' docs),
   save/load
 - internal/cli: subcommands (submit, queue, show, wait, worker, ...), the JSON
   result envelope and exit codes, input copying, mark and calibration,

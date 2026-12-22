@@ -206,12 +206,19 @@ func (s *Session) Send(ctx context.Context, line string) error {
 		go func(i int, a *agent.Agent) {
 			defer wg.Done()
 			ui.Current.SlotBegin(a.Name, agent.Header(a), text)
-			if a.Mode == "guide" {
+			summary := ""
+			switch a.Mode {
+			case "guide":
 				replies[i], errs[i] = s.guideTurn(ctx, a, text)
-			} else {
+			case "code":
+				replies[i], summary, errs[i] = s.codeTurn(ctx, a, text)
+			default:
 				replies[i], errs[i] = s.chatTurn(ctx, a, text)
 			}
-			ui.Current.SlotEnd(a.Name, endSummary(a.LastStats, errs[i]))
+			if summary == "" {
+				summary = endSummary(a.LastStats, errs[i])
+			}
+			ui.Current.SlotEnd(a.Name, summary)
 		}(i, a)
 	}
 	wg.Wait()
@@ -358,12 +365,22 @@ func (s *Session) Replies(slot string) []string {
 	}
 	if a := s.Slot(slot); a != nil {
 		for _, m := range a.Messages {
-			if m.Role == "assistant" && strings.TrimSpace(m.Content) != "" {
-				out = append(out, m.Content)
+			if said := Spoken(a, m); m.Role == "assistant" && said != "" {
+				out = append(out, said)
 			}
 		}
 	}
 	return out
+}
+
+// Spoken is what a reply says to the person: for a slot that uses tools
+// (guide, code), without the tool calls and thinking.
+func Spoken(a *agent.Agent, m llm.Message) string {
+	if a.Mode != "guide" && a.Mode != "code" {
+		return strings.TrimSpace(m.Content)
+	}
+	_, said := agent.ParseActions(m.Content)
+	return strings.TrimSpace(agent.ReThink.ReplaceAllString(said, ""))
 }
 
 // Conversation is a slot's conversation as plain text: what you said and
@@ -385,9 +402,11 @@ func (s *Session) Conversation(slot string) string {
 		for _, m := range a.Messages {
 			switch m.Role {
 			case "user":
-				add("you", m.Content)
+				if !strings.HasPrefix(m.Content, agent.ToolResultPrefix) {
+					add("you", m.Content)
+				}
 			case "assistant":
-				add(a.Name, m.Content)
+				add(a.Name, Spoken(a, m))
 			}
 		}
 	}
@@ -404,6 +423,7 @@ type savedSlot struct {
 	NumCtx   int            `json:"num_ctx"`
 	Options  map[string]any `json:"options,omitempty"`
 	Messages []llm.Message  `json:"messages"`
+	Code     string         `json:"code,omitempty"`
 }
 
 type savedSession struct {
@@ -421,7 +441,7 @@ func (s *Session) Save() error {
 	s.Mu.Lock()
 	out := savedSession{Targets: s.Targets, Shared: s.Shared, Log: s.Log, View: s.View}
 	for _, a := range s.Slots {
-		out.Slots = append(out.Slots, savedSlot{a.Name, a.Model, a.Mode, a.System, a.NumCtx, a.Options, a.Messages})
+		out.Slots = append(out.Slots, savedSlot{a.Name, a.Model, a.Mode, a.System, a.NumCtx, a.Options, a.Messages, a.Code})
 	}
 	s.Mu.Unlock()
 	data, err := json.MarshalIndent(out, "", "  ")
@@ -447,7 +467,7 @@ func (s *Session) Load(template *agent.Agent) error {
 	}
 	var slots []*agent.Agent
 	for _, ss := range in.Slots {
-		a := &agent.Agent{Name: ss.Name, Model: ss.Model, Mode: ss.Mode, System: ss.System, NumCtx: ss.NumCtx,
+		a := &agent.Agent{Name: ss.Name, Model: ss.Model, Mode: ss.Mode, System: ss.System, NumCtx: ss.NumCtx, Code: ss.Code,
 			Options: ss.Options, MaxTurns: template.MaxTurns, Stream: template.Stream, Native: template.Native}
 		if a.Options == nil {
 			a.Options = map[string]any{}

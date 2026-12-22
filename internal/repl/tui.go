@@ -7,7 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -172,16 +173,18 @@ type tuiModel struct {
 	showConsole bool
 	showQueue   bool
 	queuePane   *pane
-	mouse       bool   // the mouse wheel scrolls; off, the terminal selects text
-	view        string // "single": only the slot you talk to; "": all side by side
-	viewDirty   bool   // f3 pressed during a reply: saved to the session when it's done
+	mouse       bool       // the mouse wheel scrolls; off, the terminal selects text
+	sel         *selection // a mouse drag in progress (selecting text to copy)
+	flash       string     // a short note in the status bar, such as "copied 3 lines"
+	view        string     // "single": only the slot you talk to; "": all side by side
+	viewDirty   bool       // f3 pressed during a reply: saved to the session when it's done
 	queueText   string
 	queueSum    string
 	route       string
 	snap        []slotView
 	shared      bool
 	targets     []string
-	input       textinput.Model
+	input       textarea.Model
 	busy        bool
 	cancel      context.CancelFunc
 	history     []string
@@ -198,9 +201,7 @@ var (
 )
 
 func newTUIModel(s *session.Session) *tuiModel {
-	in := textinput.New()
-	in.Prompt = "› "
-	in.PromptStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	in := newInput()
 	in.Placeholder = "message the target slots, @name to pick slots, /help for commands"
 	if len(s.Slots) > 0 && s.Slots[0].Mode == "guide" {
 		in.Placeholder = "ask " + s.Slots[0].Name + " how MachineFriends works, or anything else · @name picks slots · /help"
@@ -245,9 +246,11 @@ func (m *tuiModel) restoreTranscripts() {
 			continue
 		}
 		for _, msg := range a.Messages {
-			switch msg.Role {
-			case "user", "assistant":
-				said(msg.Role == "user", msg.Content)
+			switch {
+			case msg.Role == "user" && !strings.HasPrefix(msg.Content, agent.ToolResultPrefix):
+				said(true, msg.Content)
+			case msg.Role == "assistant":
+				said(false, session.Spoken(a, msg))
 			}
 		}
 	}
@@ -337,7 +340,7 @@ func (m *tuiModel) layout() {
 	if !m.ready {
 		return
 	}
-	area := max(m.height-2, 3)
+	area := m.area()
 	m.console.resize(m.width, area-1)
 	m.queuePane.resize(m.width, area-1)
 	vis := m.visible()
@@ -355,7 +358,7 @@ func (m *tuiModel) layout() {
 }
 
 func (m *tuiModel) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, func() tea.Msg { q := loadQueue(); q.tick = true; return q })
+	return tea.Batch(textarea.Blink, func() tea.Msg { q := loadQueue(); q.tick = true; return q })
 }
 
 // loadQueue reads the work queue for the worklist panel and status bar.
@@ -406,7 +409,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height, m.ready = msg.Width, msg.Height, true
-		m.input.Width = max(msg.Width-4, 10)
+		m.input.SetWidth(max(msg.Width, 10))
+		m.fitInput()
 		m.layout()
 		return m, nil
 	case printMsg:
@@ -485,14 +489,19 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	case tea.MouseMsg:
-		if msg.Action != tea.MouseActionPress {
-			return m, nil
-		}
-		switch msg.Button {
-		case tea.MouseButtonWheelUp:
+		switch {
+		case msg.Button == tea.MouseButtonWheelUp && msg.Action == tea.MouseActionPress:
 			m.scrollAt(msg.X, -3)
-		case tea.MouseButtonWheelDown:
+		case msg.Button == tea.MouseButtonWheelDown && msg.Action == tea.MouseActionPress:
 			m.scrollAt(msg.X, 3)
+		case msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress:
+			m.sel = m.selectAt(msg.X, msg.Y)
+		case msg.Action == tea.MouseActionMotion && m.sel != nil:
+			m.sel.extend(msg.X, msg.Y)
+		case msg.Action == tea.MouseActionRelease && m.sel != nil:
+			m.sel.extend(msg.X, msg.Y)
+			m.flash = m.sel.copy()
+			m.sel = nil
 		}
 		return m, nil
 	}
@@ -502,6 +511,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.flash = ""
 
 	switch msg.Type {
 	case tea.KeyCtrlC:
@@ -591,6 +601,9 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyUp:
+		if m.input.Line() > 0 {
+			break // moving within a message of several lines
+		}
 		if m.histPos > 0 {
 			m.histPos--
 			m.input.SetValue(m.history[m.histPos])
@@ -598,6 +611,9 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyDown:
+		if m.input.Line() < m.input.LineCount()-1 {
+			break
+		}
 		if m.histPos < len(m.history)-1 {
 			m.histPos++
 			m.input.SetValue(m.history[m.histPos])
@@ -614,11 +630,15 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyEnter:
+		if msg.Alt {
+			break // alt-enter: a new line in the message
+		}
 		line := strings.TrimSpace(m.input.Value())
 		if m.busy || line == "" {
 			return m, nil
 		}
 		m.input.Reset()
+		m.fitInput()
 		m.history = append(m.history, line)
 		m.histPos = len(m.history)
 		if strings.HasPrefix(line, "/") {
@@ -638,6 +658,7 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	m.fitInput()
 	return m, cmd
 }
 
@@ -680,14 +701,14 @@ func (m *tuiModel) View() string {
 	if !m.ready {
 		return "starting..."
 	}
-	area := max(m.height-2, 3)
+	area := m.area()
 	var body string
 	if m.showQueue {
 		title := fit(ui.ColorBold+" worklist"+ui.ColorReset+ui.ColorDim+"  (ctrl-w or esc: back to the slots)  "+ui.ColorReset+m.queuePane.scrollHint(), m.width)
-		body = title + "\n" + m.queuePane.vp.View()
+		body = title + "\n" + m.paneView(m.queuePane)
 	} else if m.showConsole {
 		title := fit(ui.ColorBold+" console"+ui.ColorReset+ui.ColorDim+"  (esc: back to the slots)  "+ui.ColorReset+m.console.scrollHint(), m.width)
-		body = title + "\n" + m.console.vp.View()
+		body = title + "\n" + m.paneView(m.console)
 	} else {
 		body = m.columnsView(area)
 	}
@@ -717,7 +738,7 @@ func (m *tuiModel) columnsView(area int) string {
 			fit("  ctx "+ctxBar(v.ctxUsed, v.numCtx, max(4, min(16, w-22))), w),
 			sepStyle.Render(strings.Repeat("─", w)),
 		}
-		content := p.vp.View()
+		content := m.paneView(p)
 		if p.log.Len() == 0 {
 			content = ui.ColorDim + "  (no messages yet)" + ui.ColorReset
 		}
@@ -773,19 +794,22 @@ func (m *tuiModel) statusBar() string {
 	if m.queueSum != "" {
 		left += barStyle.Render("│ queue: " + m.queueSum + " ")
 	}
-	mouse := "f2 select text"
-	if !m.mouse {
-		mouse = "f2 wheel scrolls"
-	}
-	// The longest hint that fits: scrolling and keys, then less.
-	var right string
 	view := "f3 one window"
 	if m.view == "single" {
 		view = "f3 side by side"
 	}
-	for _, hint := range []string{" wheel/pgup scroll · " + mouse + " · /copy · " + view + " · ctrl-w worklist · esc console ",
-		" " + mouse + " · /copy · " + view + " · ctrl-w · esc ", " " + mouse + " · /copy ", ""} {
-		right = barStyle.Render(hint)
+	hints := []string{" drag copies · wheel scrolls · " + view + " · ctrl-w worklist · esc console ", " drag copies · " + view + " ", ""}
+	if !m.mouse {
+		hints = []string{" the terminal has the mouse: f2 gives it back · " + view + " ", " f2: mouse back ", ""}
+	}
+	style := barStyle
+	if m.flash != "" {
+		hints, style = []string{" ✓ " + m.flash + " ", ""}, barAccent
+	}
+	// The longest hint that fits.
+	var right string
+	for _, hint := range hints {
+		right = style.Render(hint)
 		if m.width-lipgloss.Width(left)-lipgloss.Width(right) >= 0 {
 			break
 		}
@@ -796,6 +820,53 @@ func (m *tuiModel) statusBar() string {
 	}
 	return left + barStyle.Render(strings.Repeat(" ", gap)) + right
 }
+
+// newInput is the message box: it wraps at the edge of the screen and grows
+// with the message (up to maxInputLines). Enter sends; alt-enter or ctrl-j
+// starts a new line, and pasted text keeps its lines.
+func newInput() textarea.Model {
+	in := textarea.New()
+	in.ShowLineNumbers = false
+	in.CharLimit = 0
+	in.MaxHeight = maxInputLines
+	in.SetHeight(1)
+	in.Prompt = ""
+	in.SetPromptFunc(2, func(line int) string {
+		if line == 0 {
+			return ui.ColorGreen + "› " + ui.ColorReset
+		}
+		return "  "
+	})
+	in.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	in.FocusedStyle.Base = lipgloss.NewStyle()
+	in.BlurredStyle.Base = lipgloss.NewStyle()
+	in.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("alt+enter", "ctrl+j"))
+	return in
+}
+
+const maxInputLines = 8
+
+// inputLines is how many screen lines the message takes, wrapped.
+func (m *tuiModel) inputLines() int {
+	w := max(m.input.Width(), 1)
+	n := 0
+	for _, l := range strings.Split(m.input.Value(), "\n") {
+		n += max(1, (lipgloss.Width(l)+w)/w) // a full line wraps the cursor onto the next
+	}
+	return min(max(n, 1), maxInputLines)
+}
+
+// fitInput makes the message box as tall as the message.
+func (m *tuiModel) fitInput() {
+	if h := m.inputLines(); h != m.input.Height() {
+		m.input.SetHeight(h)
+		m.layout()
+	}
+}
+
+// area is the height left for the columns above the status bar and the
+// message box.
+func (m *tuiModel) area() int { return max(m.height-1-m.input.Height(), 3) }
 
 func (m *tuiModel) inputLine() string {
 	return m.input.View()

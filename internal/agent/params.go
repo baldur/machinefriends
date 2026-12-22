@@ -194,4 +194,4 @@ func Header(a *Agent) string {
 // IsMode reports whether m is a slot mode: chat (just talk), guide (answers
 // questions about MachineFriends, can read files) or agent (messages become
 // worklist tasks).
-func IsMode(m string) bool { return m == "chat" || m == "guide" || m == "agent" }
+func IsMode(m string) bool { return m == "chat" || m == "guide" || m == "agent" || m == "code" }

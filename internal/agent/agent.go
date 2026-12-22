@@ -118,6 +118,7 @@ type Agent struct {
 	Messages  []llm.Message
 	LastStats llm.Stats
 	Seen      map[string]bool // files read or written in this conversation
+	Code      string          // code mode: the code session (its worktree and branch), "" until the first message
 
 	// Unattended work (queued tasks). All optional.
 	Unattended  bool                                     // nobody is watching: nudge instead of waiting for the user

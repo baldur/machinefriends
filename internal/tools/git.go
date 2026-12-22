@@ -152,3 +152,14 @@ func colorizeDiff(d string) string {
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
+
+// ColorizeDiff adds terminal colours to a unified diff.
+func ColorizeDiff(d string) string { return colorizeDiff(d) }
+
+// ShortHome writes a path in the home folder as ~/...
+func ShortHome(p string) string {
+	if home, err := os.UserHomeDir(); err == nil && (p == home || strings.HasPrefix(p, home+"/")) {
+		return "~" + strings.TrimPrefix(p, home)
+	}
+	return p
+}

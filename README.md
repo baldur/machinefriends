@@ -90,14 +90,20 @@ the machine, so it doesn't fight the worker for memory. See
 put several side by side, send them the same prompt, compare settings, and
 see context use and speed as you go. The first slot is a guide that knows
 how MachineFriends works and can answer questions about your setup
-(`/ask how does escalation work?`). The REPL never changes files; a message
-to a slot in agent mode becomes a queued task instead.
+(`/ask how does escalation work?`). The REPL never changes your files
+itself: a message to a slot in agent mode becomes a queued task, and a slot
+in code mode codes with you live in its own git worktree, so nothing reaches
+your working copy until you `/apply` it.
 
 ```sh
 machinefriends                      # in a project directory
 #   /add b qwen3-coder:30b temp=0.2  add a slot
 #   @all explain this function       send to every slot
 #   /help                            all commands
+
+# coding with a model, live, in its own worktree
+#   /mode main code                  then just say what you want
+#   /changes  /apply  /undo  /discard
 ```
 
 ## Docs

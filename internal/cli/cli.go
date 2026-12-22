@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,6 +53,7 @@ var Subcommands = map[string]func(args []string) error{
 	"lease":        Lease,
 	"worker":       cliWorker,
 	"run-task":     cliRunTask,
+	"code-turn":    cliCodeTurn,
 }
 
 const QueueHelp = `work queue:
@@ -1032,6 +1034,24 @@ func Spend(args []string) error {
 		ui.Say("  %-46s %s%s\n", m, llm.FormatUSD(c), est)
 	}
 	return nil
+}
+
+// cliCodeTurn runs one message of a REPL code session (started by the
+// REPL): the spec as JSON in the argument, the message on stdin, events
+// as JSON lines on stdout.
+func cliCodeTurn(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: machinefriends code-turn SPEC_JSON < message (started by the REPL)")
+	}
+	var spec worker.CodeTurnSpec
+	if err := json.Unmarshal([]byte(args[0]), &spec); err != nil {
+		return err
+	}
+	msg, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	return worker.RunCodeTurn(spec, string(msg), os.Stdout)
 }
 
 func cliRunTask(args []string) error {

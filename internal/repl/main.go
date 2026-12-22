@@ -72,7 +72,7 @@ func Main() {
 				mode = args[i+1]
 				i++
 			} else {
-				fmt.Fprintln(os.Stderr, "--mode is chat, guide or agent")
+				fmt.Fprintln(os.Stderr, "--mode is chat, guide, agent or code")
 				os.Exit(2)
 			}
 		case "--ctx":
@@ -233,7 +233,7 @@ as a task, which works in its own git worktree and waits for your review
 
 flags:
   -m, --model name     model for the first slot (default: qwen3-next:80b-a3b-instruct-q4_K_M)
-      --mode m         first slot's mode: guide (default), chat or agent
+      --mode m         first slot's mode: guide (default), chat, agent or code
       --ctx n          context window in tokens (default: 32768)
       --plain          line-mode REPL instead of the full-screen interface
       --resume         restore the last session's slots and conversations

@@ -12,9 +12,11 @@ import (
 	"github.com/baldur/machinefriends/internal/agent"
 	"github.com/baldur/machinefriends/internal/cli"
 	"github.com/baldur/machinefriends/internal/llm"
+	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/session"
 	"github.com/baldur/machinefriends/internal/tools"
 	"github.com/baldur/machinefriends/internal/ui"
+	"github.com/baldur/machinefriends/internal/worker"
 )
 
 type command struct {
@@ -37,7 +39,9 @@ func init() {
 		"use":     {"/use SLOT.. | all", "set which slots get messages without @names", cmdUse},
 		"set":     {"/set [SLOT|all] k=v..", "change settings (temp, top_p, top_k, seed, ctx, model, mode...)", cmdSet},
 		"unset":   {"/unset [SLOT|all] KEY..", "go back to the model's default for a setting", cmdUnset},
-		"mode":    {"/mode [SLOT] chat|guide|agent", "chat; guide: knows MachineFriends, reads files; agent: messages become worklist tasks", cmdMode},
+		"mode":    {"/mode [SLOT] chat|guide|agent|code", "chat; guide: knows MachineFriends, reads files; agent: messages become worklist tasks; code: codes with you live in its own worktree", cmdMode},
+		"changes": {"/changes [SLOT]", "what a code slot changed that you haven't applied", codeCmd(session.CodeChanges)},
+		"undo":    {"/undo [SLOT]", "take back a code slot's last change", codeCmd(session.CodeUndo)},
 		"ask":     {"/ask QUESTION", "ask the guide how MachineFriends works (adds a guide slot)", nil},
 		"system":  {"/system SLOT [TEXT|off]", "show or set a chat slot's system prompt", cmdSystem},
 		"model":   {"/model [NAME]", "show or switch the model of the target slots", cmdModel},
@@ -62,8 +66,8 @@ func init() {
 		"answer":      {"/answer ID TEXT", "answer a task's question", queueCmd(cli.Answer)},
 		"mark":        {"/mark ID good|bad", "say whether a task's result was right (for calibration)", queueCmd(cli.Mark)},
 		"calibration": {"/calibration", "how well verdicts and confidence matched your decisions", queueCmd(cli.Calibration)},
-		"apply":       {"/apply ID", "apply a reviewed task's changes to the project", queueCmd(cli.Apply)},
-		"discard":     {"/discard ID", "throw a task's branch away", queueCmd(cli.Discard)},
+		"apply":       {"/apply [ID|SLOT]", "copy a reviewed task's or a code slot's changes into your working tree", orCode(session.CodeApply, queueCmd(cli.Apply))},
+		"discard":     {"/discard [ID|SLOT]", "throw a task's branch, or a code slot's worktree and conversation, away", orCode(session.CodeDiscard, queueCmd(cli.Discard))},
 		"status":      {"/status", "worker, machine, cloud budget and queue", queueCmd(cli.Status)},
 		"spend":       {"/spend", "cloud spending", queueCmd(cli.Spend)},
 		"usage":       {"/usage [--since 7d]", "how well the Mac was used: free time worked, GPU, memory, tokens", queueCmd(cli.UsageCmd)},
@@ -78,6 +82,50 @@ func queueCmd(fn func(args []string) error) func(*session.Session, []string) boo
 			errorf("%v", err)
 		}
 		return false
+	}
+}
+
+// codeSlot is the code slot a command is about: the one named, or the
+// first target in code mode.
+func codeSlot(s *session.Session, args []string) (*agent.Agent, bool) {
+	if len(args) > 0 {
+		if a := s.Slot(args[0]); a != nil && a.Mode == "code" {
+			return a, true
+		}
+		return nil, false
+	}
+	for _, name := range s.Targets {
+		if a := s.Slot(name); a != nil && a.Mode == "code" {
+			return a, true
+		}
+	}
+	return nil, false
+}
+
+// codeCmd runs fn on a code slot.
+func codeCmd(fn func(*agent.Agent) error) func(*session.Session, []string) bool {
+	return func(s *session.Session, args []string) bool {
+		a, ok := codeSlot(s, args)
+		if !ok {
+			errorf("no code slot: name one, or /mode SLOT code")
+			return false
+		}
+		if err := fn(a); err != nil {
+			errorf("%v", err)
+		}
+		s.Save()
+		return false
+	}
+}
+
+// orCode runs fn on a code slot when the argument is one (or there is no
+// argument and a target is in code mode), else the queue command.
+func orCode(fn func(*agent.Agent) error, queued func(*session.Session, []string) bool) func(*session.Session, []string) bool {
+	return func(s *session.Session, args []string) bool {
+		if _, ok := codeSlot(s, args); ok {
+			return codeCmd(fn)(s, args)
+		}
+		return queued(s, args)
 	}
 }
 
@@ -324,12 +372,20 @@ func cmdUnset(s *session.Session, args []string) bool {
 func cmdMode(s *session.Session, args []string) bool {
 	slots, rest, err := slotArgs(s, args, agent.IsMode)
 	if err != nil || len(rest) != 1 {
-		errorf("usage: /mode [SLOT] chat|guide|agent")
+		errorf("usage: /mode [SLOT] chat|guide|agent|code")
 		return false
 	}
 	for _, a := range slots {
 		a.Mode = rest[0]
 		ui.Say("  %s is now in %s mode\n", a.Name, a.Mode)
+		if a.Mode == "code" {
+			cwd, _ := os.Getwd()
+			if _, err := queue.GitRoot(cwd); err != nil {
+				ui.Say("  %s%v%s\n", ui.ColorYellow, worker.NotAProject(cwd), ui.ColorReset)
+				continue
+			}
+			ui.Say("  it codes with you live in its own worktree (made with its first message): /changes, /apply, /undo, /discard\n")
+		}
 	}
 	return false
 }
