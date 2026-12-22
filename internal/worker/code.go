@@ -83,12 +83,105 @@ func WriteCodeSession(cs CodeSession) error {
 	return config.WriteFileAtomic(codeSessionPath(cs.ID), data)
 }
 
-// NotAProject explains why code mode can't start in dir.
+// NotAProject explains why code mode can't start in dir, and what to do.
 func NotAProject(dir string) error {
-	return fmt.Errorf("code mode needs a project kept in git, and %s isn't one. It works on its own copy of the project "+
-		"(a git worktree) and you take its changes with /apply, so it has to start from a git repository. "+
-		"Quit (ctrl-d) and start machinefriends in your project's folder, or run `git init` here first", tools.ShortHome(dir))
+	return fmt.Errorf("code mode can't work in %s yet: it isn't a git project.\n\n"+
+		"Why it matters: in code mode the model edits files and runs commands. To keep that safe it never works in your "+
+		"folder itself: it works on a separate copy (a git worktree), in a sandbox that can only write to that copy, and "+
+		"nothing reaches your files until you take it with /apply (and /undo takes a step back). That copy is made with "+
+		"git, so the folder needs to be a git project.\n\n"+
+		"/init sets this folder up for you: it makes it a git project and saves what's in it now as the first version "+
+		"(nothing is sent anywhere). Or quit (ctrl-d) and start machinefriends in a project folder that already uses git.",
+		tools.ShortHome(dir))
 }
+
+// InitProject makes dir a git project for code mode: git init, a .gitignore
+// for the usual clutter and secrets when there is none, and a first commit
+// of what is there. It refuses the home folder and the top of the disk,
+// and folders too big to be one project, and undoes itself on failure.
+func InitProject(dir string) (string, error) {
+	if _, err := queue.GitRoot(dir); err == nil {
+		return "", fmt.Errorf("%s is a git project already", tools.ShortHome(dir))
+	}
+	home, _ := os.UserHomeDir()
+	if dir == home || dir == "/" || filepath.Dir(dir) == "/" {
+		return "", fmt.Errorf("%s is too broad to be one project: start machinefriends in the project's own folder", tools.ShortHome(dir))
+	}
+	notes := []string{}
+	ignore := filepath.Join(dir, ".gitignore")
+	madeIgnore := false
+	if _, err := os.Stat(ignore); os.IsNotExist(err) {
+		if err := os.WriteFile(ignore, []byte(defaultGitignore), 0644); err != nil {
+			return "", err
+		}
+		madeIgnore = true
+		notes = append(notes, "a .gitignore that leaves out clutter and secrets (.env, node_modules, .venv, build output, .DS_Store)")
+	}
+	undo := func() {
+		os.RemoveAll(filepath.Join(dir, ".git"))
+		if madeIgnore {
+			os.Remove(ignore)
+		}
+	}
+	if _, err := tools.RunGit(dir, "init", "-q"); err != nil {
+		undo()
+		return "", err
+	}
+	list, err := tools.RunGit(dir, "add", "-A", "--dry-run")
+	if err != nil {
+		undo()
+		return "", err
+	}
+	files := 0
+	var bytes int64
+	for _, line := range strings.Split(strings.TrimSpace(list), "\n") {
+		name, ok := strings.CutPrefix(line, "add '")
+		if !ok {
+			continue
+		}
+		files++
+		if fi, err := os.Stat(filepath.Join(dir, strings.TrimSuffix(name, "'"))); err == nil {
+			bytes += fi.Size()
+		}
+	}
+	if files > 5000 || bytes > 500<<20 {
+		undo()
+		return "", fmt.Errorf("%s has %d files (%d MB): too much for one project, or it holds data that shouldn't be in git. "+
+			"Start machinefriends in the project's own folder, or add a .gitignore first", tools.ShortHome(dir), files, bytes>>20)
+	}
+	if _, err := tools.RunGit(dir, "add", "-A"); err != nil {
+		undo()
+		return "", err
+	}
+	args := []string{"commit", "-q", "--allow-empty", "-m", "First version (set up by MachineFriends for code mode)"}
+	if name, _ := tools.RunGit(dir, "config", "user.name"); strings.TrimSpace(name) == "" {
+		args = append([]string{"-c", "user.name=MachineFriends", "-c", "user.email=machinefriends@localhost"}, args...)
+	}
+	if _, err := tools.RunGit(dir, args...); err != nil {
+		undo()
+		return "", err
+	}
+	notes = append([]string{fmt.Sprintf("made it a git project and saved its %d files as the first version", files)}, notes...)
+	return strings.Join(notes, "; and "), nil
+}
+
+const defaultGitignore = `# Left out of git (written by MachineFriends; change as you like)
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+dist/
+build/
+target/
+*.log
+.mf/
+`
 
 // StartCodeSession makes a worktree for a slot's code session on a new
 // branch from the project's HEAD.

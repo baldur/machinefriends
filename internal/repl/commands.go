@@ -41,6 +41,7 @@ func init() {
 		"set":     {"/set [SLOT|all] k=v..", "change settings (temp, top_p, top_k, seed, ctx, model, mode, think=on|off|hide...)", cmdSet},
 		"unset":   {"/unset [SLOT|all] KEY..", "go back to the model's default for a setting", cmdUnset},
 		"mode":    {"/mode [SLOT] chat|guide|agent|code", "chat; guide: knows MachineFriends, reads files; agent: messages become worklist tasks; code: codes with you live in its own worktree", cmdMode},
+		"init":    {"/init", "make this folder a git project so code mode can work here (git init and a first version)", cmdInit},
 		"changes": {"/changes [SLOT]", "what a code slot changed that you haven't applied", codeCmd(session.CodeChanges)},
 		"undo":    {"/undo [SLOT]", "take back a code slot's last change", codeCmd(session.CodeUndo)},
 		"ask":     {"/ask QUESTION", "ask the guide how MachineFriends works (adds a guide slot)", nil},
@@ -84,6 +85,39 @@ func queueCmd(fn func(args []string) error) func(*session.Session, []string) boo
 		}
 		return false
 	}
+}
+
+// codeModeNote explains, at the start, why a code slot can't work in this
+// folder yet; "" when it can (or there is no code slot).
+func codeModeNote(s *session.Session) string {
+	for _, a := range s.Slots {
+		if a.Mode == "code" {
+			cwd, _ := os.Getwd()
+			if _, err := queue.GitRoot(cwd); err != nil {
+				return worker.NotAProject(cwd).Error()
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// cmdInit sets the current folder up as a git project for code mode.
+func cmdInit(s *session.Session, _ []string) bool {
+	cwd, _ := os.Getwd()
+	did, err := worker.InitProject(cwd)
+	if err != nil {
+		errorf("%v", err)
+		return false
+	}
+	ui.Say("  %s%s%s\n", ui.ColorGreen, did, ui.ColorReset)
+	for _, a := range s.Slots {
+		if a.Mode == "code" {
+			ui.Say("  code mode is ready: send %s a message\n", a.Name)
+			break
+		}
+	}
+	return false
 }
 
 // codeSlot is the code slot a command is about: the one named, or the
@@ -386,7 +420,7 @@ func cmdMode(s *session.Session, args []string) bool {
 		if a.Mode == "code" {
 			cwd, _ := os.Getwd()
 			if _, err := queue.GitRoot(cwd); err != nil {
-				ui.Say("  %s%v%s\n", ui.ColorYellow, worker.NotAProject(cwd), ui.ColorReset)
+				ui.Say("  %s%s%s\n", ui.ColorYellow, strings.ReplaceAll(worker.NotAProject(cwd).Error(), "\n", "\n  "), ui.ColorReset)
 				continue
 			}
 			ui.Say("  it codes with you live in its own worktree (made with its first message): /changes, /apply, /undo, /discard\n")

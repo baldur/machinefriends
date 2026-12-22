@@ -212,6 +212,10 @@ func newTUIModel(s *session.Session) *tuiModel {
 	if len(s.Slots) > 0 && s.Slots[0].Mode == "guide" {
 		m.console.append(fmt.Sprintf("\n  %s knows how MachineFriends works: ask it anything (/mode %s chat for a plain model)\n", s.Slots[0].Name, s.Slots[0].Name))
 	}
+	if note := codeModeNote(s); note != "" {
+		m.console.append("\n  " + ui.ColorYellow + strings.ReplaceAll(note, "\n", "\n  ") + ui.ColorReset + "\n")
+		m.showConsole = true
+	}
 	m.restoreTranscripts()
 	m.snapshot()
 	return m
@@ -846,22 +850,46 @@ func newInput() textarea.Model {
 
 const maxInputLines = 8
 
-// inputLines is how many screen lines the message takes, wrapped.
+// inputLines is how many screen lines the message takes, wrapped the way
+// the text area wraps: by words, keeping the last column for the cursor.
 func (m *tuiModel) inputLines() int {
-	w := max(m.input.Width(), 1)
+	w := max(m.input.Width()-1, 1)
 	n := 0
-	for _, l := range strings.Split(m.input.Value(), "\n") {
-		n += max(1, (lipgloss.Width(l)+w)/w) // a full line wraps the cursor onto the next
+	for _, line := range strings.Split(m.input.Value(), "\n") {
+		rows, col := 1, 0
+		for _, word := range strings.SplitAfter(line, " ") {
+			lw := lipgloss.Width(strings.TrimRight(word, " "))
+			if col > 0 && col+lw > w {
+				rows, col = rows+1, 0
+			}
+			for lw > w { // a word longer than the line is cut
+				rows, lw = rows+1, lw-w
+			}
+			col += lipgloss.Width(word)
+		}
+		if col > w {
+			rows++ // the cursor after a full line starts the next one
+		}
+		n += rows
 	}
 	return min(max(n, 1), maxInputLines)
 }
 
-// fitInput makes the message box as tall as the message.
+// fitInput makes the message box as tall as the message. The text area
+// scrolled to keep the cursor in view while it was too short; with the
+// cursor at the end, setting the text again brings the start back.
 func (m *tuiModel) fitInput() {
-	if h := m.inputLines(); h != m.input.Height() {
-		m.input.SetHeight(h)
-		m.layout()
+	h := m.inputLines()
+	if h == m.input.Height() {
+		return
 	}
+	m.input.SetHeight(h)
+	lines := strings.Split(m.input.Value(), "\n")
+	li := m.input.LineInfo()
+	if m.input.Line() == len(lines)-1 && li.StartColumn+li.ColumnOffset >= len([]rune(lines[len(lines)-1])) {
+		m.input.SetValue(m.input.Value())
+	}
+	m.layout()
 }
 
 // area is the height left for the columns above the status bar and the

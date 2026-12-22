@@ -73,6 +73,14 @@ that branch. Nothing touches your working copy until you take it:
 /discard     throw the worktree and conversation away and start afresh
 ```
 
+Code mode needs the folder to be a git project: the copy it works on is a
+git worktree, and that copy is what keeps it safe (it never works in your
+folder; its sandbox can only write to the copy; you choose what to take).
+In a folder that isn't one yet, `/init` sets it up: `git init`, a
+`.gitignore` for clutter and secrets (`.env`, `node_modules`, ...) when there
+is none, and a first commit of what's there. It refuses your whole home
+folder and anything over 5,000 files or 500 MB.
+
 ctrl-c stops a turn (what it did so far is kept, and /undo takes it back).
 Use a model that is good at tool use, such as qwen3-coder; `--resume` picks
 the session up again. The status bar always shows a summary

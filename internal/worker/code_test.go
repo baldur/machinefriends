@@ -70,3 +70,30 @@ func TestACodeTurnWorksInItsOwnWorktree(t *testing.T) {
 		t.Error("and its files")
 	}
 }
+
+func TestInitSetsAFolderUpForCodeMode(t *testing.T) {
+	testkit.Home(t)
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "app.py"), []byte("print('hi')\n"), 0644)
+	os.WriteFile(filepath.Join(dir, ".env"), []byte("SECRET=1\n"), 0644)
+	if !strings.Contains(NotAProject(dir).Error(), "/init") || !strings.Contains(NotAProject(dir).Error(), "sandbox") {
+		t.Error("the message says why (the sandbox, a separate copy) and offers /init")
+	}
+	did, err := InitProject(dir)
+	if err != nil || !strings.Contains(did, "2 files") {
+		t.Fatalf("init: %q %v", did, err)
+	}
+	if files, _ := tools.RunGit(dir, "ls-files"); !strings.Contains(files, "app.py") || strings.Contains(files, ".env") {
+		t.Errorf("the first version has the code, not the secrets: %q", files)
+	}
+	if _, err := StartCodeSession(dir, "main"); err != nil {
+		t.Errorf("code mode can start now: %v", err)
+	}
+	if _, err := InitProject(dir); err == nil {
+		t.Error("a git project already")
+	}
+	home, _ := os.UserHomeDir()
+	if _, err := InitProject(home); err == nil {
+		t.Error("never the whole home folder")
+	}
+}

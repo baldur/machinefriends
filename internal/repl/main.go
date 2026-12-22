@@ -169,6 +169,9 @@ func runREPL(sess *session.Session) {
 	if sess.Slots[0].Mode == "guide" {
 		fmt.Printf("  %s knows how MachineFriends works: ask it anything (/mode %s chat for a plain model)\n", sess.Slots[0].Name, sess.Slots[0].Name)
 	}
+	if note := codeModeNote(sess); note != "" {
+		fmt.Printf("\n\n  %s%s%s\n", ui.ColorYellow, strings.ReplaceAll(note, "\n", "\n  "), ui.ColorReset)
+	}
 	fmt.Println("\n  type a message, /help for commands, Ctrl-C cancels, Ctrl-D quits")
 	fmt.Println()
 

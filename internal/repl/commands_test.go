@@ -295,3 +295,21 @@ func TestDraggingInAColumnCopiesWhatWasWritten(t *testing.T) {
 		t.Error("a click copies nothing")
 	}
 }
+
+func TestTypingKeyByKeyKeepsTheStartOfTheMessageInView(t *testing.T) {
+	t.Chdir(t.TempDir())
+	testkit.UseCapture(t)
+	for _, width := range []int{40, 50, 120} {
+		m := newTUIModel(session.NewSession(agent.NewAgent("model-a", 8000)))
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 20})
+		for _, r := range strings.Repeat("word ", 40) + "END" {
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+			m.View() // the screen is drawn after every key, which moves the text area's view
+		}
+		lines := strings.Split(ui.StripANSI(m.View()), "\n")
+		box := lines[len(lines)-m.input.Height():]
+		if !strings.HasPrefix(box[0], "› word") || !strings.Contains(box[len(box)-1], "END") {
+			t.Errorf("width %d: the whole message shows, from its start:\n%s", width, strings.Join(box, "\n"))
+		}
+	}
+}

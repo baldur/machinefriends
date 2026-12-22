@@ -83,9 +83,9 @@ func (f *FakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"capabilities": caps,
-			"parameters": "temperature 0.7\ntop_k 20\nstop \"<|im_end|>\"",
-			"details":    map[string]any{"family": "qwen3", "parameter_size": "8B", "quantization_level": "Q4_K_M"},
-			"model_info": map[string]any{"qwen3.context_length": 40960},
+			"parameters":   "temperature 0.7\ntop_k 20\nstop \"<|im_end|>\"",
+			"details":      map[string]any{"family": "qwen3", "parameter_size": "8B", "quantization_level": "Q4_K_M"},
+			"model_info":   map[string]any{"qwen3.context_length": 40960},
 		})
 		return
 	}
