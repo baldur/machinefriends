@@ -155,3 +155,18 @@ func TestSharesAndTheMachineTimeLeft(t *testing.T) {
 		}
 	}
 }
+
+func TestTheRecentPacePerHourOfTheClock(t *testing.T) {
+	now := time.Now()
+	cfg := config.Config{Standing: []config.StandingOrder{{Name: "s3", Enabled: true}}}
+	tasks := []*queue.Task{
+		run("s3", now.Add(-30*time.Hour), time.Hour, 9000), // before the window: not the recent pace
+		run("s3", now.Add(-2*time.Hour), time.Minute, 8000),
+		run("s3", now.Add(-time.Hour), time.Minute, 7500),
+		run("s3", now, time.Minute, 7000),
+	}
+	ol := Outlooks(cfg, tasks, now)[0]
+	if math.Abs(ol.PerHour-500) > 1 {
+		t.Errorf("1,000 items in the last 2 hours: %v an hour", ol.PerHour)
+	}
+}

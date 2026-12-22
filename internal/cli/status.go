@@ -126,6 +126,7 @@ type orderView struct {
 	CloudSpent  float64   `json:"cloud_ok_spent_usd,omitempty"`
 	CloudModel  string    `json:"cloud_model,omitempty"`
 	Light       bool      `json:"light,omitempty"`
+	RecentPace  bool      `json:"days_left_from_recent_pace,omitempty"` // days_left from the last 3 hours, not machine time
 }
 
 func orderViews(cfg config.Config, tasks []*queue.Task, now time.Time) (views []orderView, other map[string]time.Duration, total time.Duration) {
@@ -199,6 +200,11 @@ func orderViews(cfg config.Config, tasks []*queue.Task, now time.Time) (views []
 		}
 		if raw, ok := cfg.Order(o.Name); ok {
 			v.CloudOKUSD, v.CloudModel, v.Light = raw.OKUSD, raw.Model, raw.Light
+			// Work done mostly in the cloud: its recent pace says more than
+			// the machine time it used.
+			if ol := outlooks[o.Name]; raw.OKUSD > 0 && ol != nil && ol.PerHour > 0 && v.Remaining != nil {
+				v.DaysLeft, v.RecentPace = float64(*v.Remaining)/ol.PerHour/24, true
+			}
 			if raw.OKUSD > 0 {
 				v.CloudSpent = llm.AllowanceSpent("standing:" + o.Name)
 			}
@@ -347,6 +353,8 @@ func orderBlock(v orderView, now time.Time, w int) string {
 		switch {
 		case v.Ongoing:
 			left += dim(" · new ones keep coming")
+		case v.DaysLeft > 0 && v.RecentPace:
+			left += dim(" · about " + daysWords(v.DaysLeft) + " at the last 3 hours' pace")
 		case v.DaysLeft > 0:
 			left += dim(" · about " + daysWords(v.DaysLeft))
 		case v.HoursLeft > 0:
@@ -413,8 +421,10 @@ func (v orderView) At() bool { return strings.HasPrefix(v.Every, "daily") || v.E
 // daysWords is a wall-clock estimate in words: "5 hours", "3 days", "2 weeks".
 func daysWords(days float64) string {
 	switch {
+	case days*24 < 1.5:
+		return "an hour"
 	case days < 1:
-		return fmt.Sprintf("%.0f hours", max(1, days*24))
+		return fmt.Sprintf("%.0f hours", days*24)
 	case days < 1.5:
 		return "a day"
 	case days < 14:

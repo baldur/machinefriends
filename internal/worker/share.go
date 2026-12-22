@@ -19,6 +19,11 @@ import (
 // rate (units per machine-hour).
 const rateWindow = 72 * time.Hour
 
+// paceWindow is how far back an order's recent pace (per hour of the clock)
+// is read: for work done mostly off the Mac (cloud models), where machine
+// time says little about how fast it goes.
+const paceWindow = 3 * time.Hour
+
 // Outlook is how one standing order stands for sharing the machine.
 type Outlook struct {
 	Name       string
@@ -28,6 +33,7 @@ type Outlook struct {
 	Ongoing    bool    // its remaining work went up: new work keeps arriving, so it never ends
 	Rate       float64 // units per machine-hour; 0 when unknown
 	HoursLeft  float64 // machine-hours to finish at that rate; 0 when unknown
+	PerHour    float64 // units done per hour of the clock over the last paceWindow; 0 when unknown
 	Weight     float64 // its share, after share_auto
 	Background bool
 	Held       bool    // another focus holds it
@@ -149,6 +155,14 @@ func progress(cfg config.Config, all, runs []*queue.Task, group string, now time
 	}
 	// One rise can be a fresh inventory; new work arriving rises again and again.
 	ol.Ongoing = rises >= 2
+	for _, r := range rs {
+		if r.Updated.After(now.Add(-paceWindow)) {
+			if h := latest.Updated.Sub(r.Updated).Hours(); h >= 0.25 && r.Backlog.Remaining > latest.Backlog.Remaining {
+				ol.PerHour = float64(r.Backlog.Remaining-latest.Backlog.Remaining) / h
+			}
+			break
+		}
+	}
 	moved := first.Backlog.Remaining - latest.Backlog.Remaining
 	spent := MachineTime(cfg, all, first.Updated, latest.Updated)[group]
 	if ol.Ongoing || moved <= 0 || spent < 10*time.Minute || ol.Remaining == 0 {
