@@ -31,6 +31,7 @@ type Session struct {
 	Targets []string      // default slots for messages without @names
 	Shared  bool          // slots see one shared transcript instead of their own histories
 	Log     []SharedEntry // the shared transcript
+	View    string        // the full-screen view: "single" shows only the slot you talk to, "" all side by side
 	Mu      sync.Mutex
 }
 
@@ -343,6 +344,56 @@ func (s *Session) ContextTokens(a *agent.Agent) int {
 	return n
 }
 
+// Replies are what a slot has answered, oldest first: from its own history,
+// or from the shared transcript when slots share one.
+func (s *Session) Replies(slot string) []string {
+	var out []string
+	if s.Shared {
+		for _, e := range s.Log {
+			if strings.EqualFold(e.From, slot) {
+				out = append(out, e.Content)
+			}
+		}
+		return out
+	}
+	if a := s.Slot(slot); a != nil {
+		for _, m := range a.Messages {
+			if m.Role == "assistant" && strings.TrimSpace(m.Content) != "" {
+				out = append(out, m.Content)
+			}
+		}
+	}
+	return out
+}
+
+// Conversation is a slot's conversation as plain text: what you said and
+// what it answered.
+func (s *Session) Conversation(slot string) string {
+	var b strings.Builder
+	add := func(who, text string) {
+		if text = strings.TrimSpace(text); text != "" {
+			fmt.Fprintf(&b, "%s: %s\n\n", who, text)
+		}
+	}
+	if s.Shared {
+		for _, e := range s.Log {
+			if e.From == "user" || strings.EqualFold(e.From, slot) {
+				add(map[bool]string{true: "you", false: e.From}[e.From == "user"], e.Content)
+			}
+		}
+	} else if a := s.Slot(slot); a != nil {
+		for _, m := range a.Messages {
+			switch m.Role {
+			case "user":
+				add("you", m.Content)
+			case "assistant":
+				add(a.Name, m.Content)
+			}
+		}
+	}
+	return strings.TrimSpace(b.String()) + "\n"
+}
+
 // --- persistence ---
 
 type savedSlot struct {
@@ -360,6 +411,7 @@ type savedSession struct {
 	Targets []string      `json:"targets"`
 	Shared  bool          `json:"shared"`
 	Log     []SharedEntry `json:"log,omitempty"`
+	View    string        `json:"view,omitempty"`
 }
 
 func (s *Session) Save() error {
@@ -367,7 +419,7 @@ func (s *Session) Save() error {
 		return err
 	}
 	s.Mu.Lock()
-	out := savedSession{Targets: s.Targets, Shared: s.Shared, Log: s.Log}
+	out := savedSession{Targets: s.Targets, Shared: s.Shared, Log: s.Log, View: s.View}
 	for _, a := range s.Slots {
 		out.Slots = append(out.Slots, savedSlot{a.Name, a.Model, a.Mode, a.System, a.NumCtx, a.Options, a.Messages})
 	}
@@ -415,7 +467,7 @@ func (s *Session) Load(template *agent.Agent) error {
 		slots = append(slots, a)
 		go llm.FetchModelInfo(context.Background(), a.Model)
 	}
-	s.Slots, s.Targets, s.Shared, s.Log = slots, in.Targets, in.Shared, in.Log
+	s.Slots, s.Targets, s.Shared, s.Log, s.View = slots, in.Targets, in.Shared, in.Log, in.View
 	if len(s.Targets) == 0 {
 		s.Targets = []string{slots[0].Name}
 	}

@@ -36,9 +36,14 @@ To read back, scroll with the mouse wheel (the column under the mouse, or
 the console or worklist when shown), **pgup**/**pgdn** or **shift-↑/↓**
 (every column), and **home**/**end** with nothing typed; a column scrolled
 back keeps its place while replies stream in and says how many lines are
-below. **f2** gives the mouse back to the terminal so you can select and
-copy text (f2 again to scroll). With `--resume` the earlier conversations
-are back in their columns. The status bar always shows a summary
+below. To copy, `/copy` puts the last reply of the slot you talk to on the
+clipboard exactly as the model wrote it (`/copy hot`, `/copy 2` for the one
+before, `/copy all` for the whole conversation); or **f2** gives the mouse
+back to the terminal so you can select text yourself (f2 again to scroll).
+**f3** (or `/view single` and `/view split`) switches between all slots side
+by side and one window with the slot you talk to; there **f4** moves to the
+next slot. The choice is kept with the session. With `--resume` the earlier
+conversations are back in their columns. The status bar always shows a summary
 (`queue: 1 running · 2 queued`).
 
 `status`, `queue` and `inbox` share one look: a symbol per state (▶ running,

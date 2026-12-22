@@ -148,3 +148,73 @@ func TestAResumedConversationCanBeReadAgain(t *testing.T) {
 		t.Errorf("the earlier conversation shows:\n%s", view)
 	}
 }
+
+func TestCopyingARepliesExactText(t *testing.T) {
+	t.Chdir(t.TempDir())
+	testkit.UseCapture(t)
+	var got string
+	orig := copyText
+	copyText = func(s string) error { got = s; return nil }
+	t.Cleanup(func() { copyText = orig })
+	a := agent.NewAgent("model-a", 8000)
+	a.Messages = append(a.Messages, llm.Message{Role: "user", Content: "one"}, llm.Message{Role: "assistant", Content: "first **answer**"},
+		llm.Message{Role: "user", Content: "two"}, llm.Message{Role: "assistant", Content: "second answer\n  with an indented line"})
+	sess := session.NewSession(a)
+	sess.AddSlot("hot", "model-b", a, nil)
+
+	cmdCopy(sess, nil)
+	if got != "second answer\n  with an indented line\n" {
+		t.Errorf("the last reply, exactly: %q", got)
+	}
+	cmdCopy(sess, []string{"2"})
+	if got != "first **answer**\n" {
+		t.Errorf("one back: %q", got)
+	}
+	cmdCopy(sess, []string{"main", "all"})
+	if !strings.HasPrefix(got, "you: one\n\nmain: first **answer**") {
+		t.Errorf("the conversation: %q", got)
+	}
+	got = ""
+	cmdCopy(sess, []string{"hot"})
+	if got != "" {
+		t.Error("a slot that hasn't answered has nothing to copy")
+	}
+}
+
+func TestOneWindowOrSideBySide(t *testing.T) {
+	t.Chdir(t.TempDir())
+	testkit.UseCapture(t)
+	sess := session.NewSession(agent.NewAgent("model-a", 8000))
+	sess.AddSlot("hot", "model-b", sess.Slots[0], nil)
+	m := newTUIModel(sess)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	if len(m.visible()) != 2 {
+		t.Fatal("side by side by default")
+	}
+	cmdView(sess, []string{"single", "hot"})
+	m.snapshot()
+	if v := m.visible(); len(v) != 1 || v[0].name != "hot" || sess.Targets[0] != "hot" {
+		t.Fatalf("one window, with the slot you talk to: %+v %v", v, sess.Targets)
+	}
+	if view := ui.StripANSI(m.View()); !strings.Contains(view, "1 of 2 slots") || strings.Contains(view, "model-a") {
+		t.Errorf("only hot shows, and says there are others:\n%s", view)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyF4})
+	if v := m.visible(); v[0].name != "main" || sess.Targets[0] != "main" {
+		t.Errorf("f4: the next slot, which you now talk to: %+v", v)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyF3})
+	if len(m.visible()) != 2 || sess.View != "" {
+		t.Error("f3: back to side by side")
+	}
+
+	// The choice is kept with the session.
+	sess.View = "single"
+	if err := sess.Save(); err != nil {
+		t.Fatal(err)
+	}
+	again := session.NewSession(agent.NewAgent("model-a", 8000))
+	if err := again.Load(sess.Slots[0]); err != nil || again.View != "single" {
+		t.Errorf("resumed: %v %q", err, again.View)
+	}
+}

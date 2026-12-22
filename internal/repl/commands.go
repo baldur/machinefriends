@@ -47,6 +47,8 @@ func init() {
 		"share":   {"/share on|off", "shared transcript: slots see each other's replies", cmdShare},
 		"clear":   {"/clear [SLOT|all]", "clear conversations (default: all)", cmdClear},
 		"history": {"/history [SLOT]", "show a slot's conversation", cmdHistory},
+		"copy":    {"/copy [SLOT] [N|all]", "copy a reply as written (default: the last) or the whole conversation to the clipboard", cmdCopy},
+		"view":    {"/view [single [SLOT]|split]", "one window with the slot you talk to, or all side by side (f3)", cmdView},
 		"diff":    {"/diff [args]", "show git status and diff", func(_ *session.Session, a []string) bool { tools.ShowGitDiff(strings.Join(a, " ")); return false }},
 		"tree":    {"/tree", "show the directory tree (3 levels)", func(*session.Session, []string) bool { ui.Say("  .\n"); printTree(".", "", 3); return false }},
 		"exit":    {"/exit", "quit (also Ctrl-D)", func(*session.Session, []string) bool { return true }},

@@ -172,7 +172,9 @@ type tuiModel struct {
 	showConsole bool
 	showQueue   bool
 	queuePane   *pane
-	mouse       bool // the mouse wheel scrolls; off, the terminal selects text
+	mouse       bool   // the mouse wheel scrolls; off, the terminal selects text
+	view        string // "single": only the slot you talk to; "": all side by side
+	viewDirty   bool   // f3 pressed during a reply: saved to the session when it's done
 	queueText   string
 	queueSum    string
 	route       string
@@ -282,6 +284,10 @@ func (m *tuiModel) snapshot() {
 	}
 	m.shared = m.sess.Shared
 	m.targets = append(m.targets[:0], m.sess.Targets...)
+	if m.viewDirty {
+		m.sess.View, m.viewDirty = m.view, false
+	}
+	m.view = m.sess.View
 	m.layout()
 }
 
@@ -296,9 +302,18 @@ func (m *tuiModel) pane(slot string) *pane {
 	return p
 }
 
-// visible returns the slots shown as columns: all of them, or the targets
-// first when there are more than fit.
+// visible returns the slots shown as columns: in the single view the one
+// you talk to; else all of them, or the targets first when there are more
+// than fit.
 func (m *tuiModel) visible() []slotView {
+	if m.view == "single" && len(m.snap) > 0 {
+		for _, v := range m.snap {
+			if v.target {
+				return []slotView{v}
+			}
+		}
+		return m.snap[:1]
+	}
 	if len(m.snap) <= maxColumns {
 		return m.snap
 	}
@@ -515,6 +530,33 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.showConsole = false
 		}
 		return m, func() tea.Msg { return loadQueue() }
+	case tea.KeyF3:
+		if m.view == "single" {
+			m.view = ""
+		} else {
+			m.view = "single"
+		}
+		if m.busy {
+			m.viewDirty = true
+		} else {
+			m.sess.View = m.view
+		}
+		m.layout()
+		return m, nil
+	case tea.KeyF4:
+		// The single view's next slot, which you then talk to.
+		if m.view != "single" || m.busy || len(m.snap) < 2 {
+			return m, nil
+		}
+		cur := m.visible()[0].name
+		for i, v := range m.snap {
+			if v.name == cur {
+				m.sess.Targets = []string{m.snap[(i+1)%len(m.snap)].name}
+				break
+			}
+		}
+		m.snapshot()
+		return m, nil
 	case tea.KeyF2:
 		m.mouse = !m.mouse
 		if m.mouse {
@@ -665,8 +707,12 @@ func (m *tuiModel) columnsView(area int) string {
 		if v.target {
 			mark = ui.ColorGreen + "→ " + ui.ColorReset
 		}
+		others := ""
+		if m.view == "single" && len(m.snap) > 1 {
+			others = ui.ColorDim + fmt.Sprintf("   1 of %d slots · f4 next · f3 all side by side", len(m.snap)) + ui.ColorReset
+		}
 		lines := []string{
-			fit(mark+ui.ColorBold+v.name+ui.ColorReset+" "+v.model+ui.ColorDim+" · "+v.mode+ui.ColorReset, w),
+			fit(mark+ui.ColorBold+v.name+ui.ColorReset+" "+v.model+ui.ColorDim+" · "+v.mode+ui.ColorReset+others, w),
 			fit("  "+v.params, w),
 			fit("  ctx "+ctxBar(v.ctxUsed, v.numCtx, max(4, min(16, w-22))), w),
 			sepStyle.Render(strings.Repeat("─", w)),
@@ -733,7 +779,12 @@ func (m *tuiModel) statusBar() string {
 	}
 	// The longest hint that fits: scrolling and keys, then less.
 	var right string
-	for _, hint := range []string{" wheel/pgup scroll · " + mouse + " · ctrl-w worklist · esc console ", " " + mouse + " · ctrl-w · esc ", ""} {
+	view := "f3 one window"
+	if m.view == "single" {
+		view = "f3 side by side"
+	}
+	for _, hint := range []string{" wheel/pgup scroll · " + mouse + " · /copy · " + view + " · ctrl-w worklist · esc console ",
+		" " + mouse + " · /copy · " + view + " · ctrl-w · esc ", " " + mouse + " · /copy ", ""} {
 		right = barStyle.Render(hint)
 		if m.width-lipgloss.Width(left)-lipgloss.Width(right) >= 0 {
 			break
