@@ -113,7 +113,9 @@ func RunTask(id, specName string) error {
 	fu := &fileUI{f: logf, taskID: id}
 	ui.Current = fu
 	llm.CurrentTaskID = id
-	llm.CurrentAllowanceID, llm.CurrentAllowanceUSD = queue.AllowanceOf(t)
+	if al := queue.AllowanceOf(t, cfg); al.USD > 0 {
+		llm.CurrentAllowanceID, llm.CurrentAllowanceUSD = al.ID, al.USD
+	}
 	stage := t.CurrentStage()
 	opts := roleOptions(spec, cfg, t, stage)
 	fu.write(fmt.Sprintf("\n===== %s with %s (%s) at %s =====\n", stage, spec.Name, spec.Model, time.Now().Format(time.RFC3339)))
@@ -235,10 +237,10 @@ func applyOutcome(t *queue.Task, outcome, summary string, spec config.ModelSpec,
 		// Something only the person can fix; retrying wouldn't help.
 		t.Status, t.Note = queue.StatusBlocked, summary
 	case "budget":
-		if _, usd := queue.AllowanceOf(t); usd > 0 {
+		if cfg, _ := config.Load(); queue.AllowanceOf(t, cfg).USD > 0 {
 			// Its own allowance is spent: the scheduler sees that, and more
 			// allowance (machinefriends ok) lets it use the cloud again.
-			t.Status, t.Note = queue.StatusQueued, fmt.Sprintf("its $%.2f cloud allowance is spent; local only", usd)
+			t.Status, t.Note = queue.StatusQueued, "its cloud allowance is spent; local only"
 			break
 		}
 		// Don't try the cloud again today: the scheduler checks CloudAfter.
@@ -319,6 +321,14 @@ func runCommandTask(ctx context.Context, t *queue.Task, fu *fileUI) stageResult 
 	// work: same priority, same fair share.
 	cmd.Env = append(os.Environ(), "MF_TASK_ID="+t.ID, "MF_TASK_DIR="+queue.TaskDir(t.ID), "MF_REPORT="+report,
 		"MF_SOURCE="+queue.SourceOf(t), "MF_PRIORITY="+strconv.Itoa(t.Priority))
+	// MF_CLOUD_OK: the person gave its standing order money for cloud models
+	// (machinefriends ok NAME USD), so a chore that keeps its data local by
+	// default may let its tasks use the cloud.
+	if cfg, err := config.Load(); err == nil {
+		if al := queue.AllowanceOf(t, cfg); al.USD > 0 && strings.HasPrefix(al.ID, "standing:") {
+			cmd.Env = append(cmd.Env, fmt.Sprintf("MF_CLOUD_OK=%.2f", al.USD))
+		}
+	}
 	cmd.Stdout, cmd.Stderr = fu.f, fu.f
 	tools.SetProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second

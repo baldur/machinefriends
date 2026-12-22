@@ -50,8 +50,8 @@ func TestATaskWithAnAllowanceUsesTheCloudNow(t *testing.T) {
 	// The parts of a task share its allowance.
 	part := &queue.Task{Kind: queue.KindAgent, Project: rush.Project, Prompt: "y", Parent: rush.ID}
 	queue.Add(part)
-	if id, usd := queue.AllowanceOf(part); id != rush.ID || usd != 5 || !queue.CloudAllowed(part, cfg) {
-		t.Errorf("a part uses the task's allowance: %s %v", id, usd)
+	if al := queue.AllowanceOf(part, cfg); al.ID != rush.ID || al.USD != 5 || !queue.CloudAllowed(part, cfg) {
+		t.Errorf("a part uses the task's allowance: %+v", al)
 	}
 
 	// Once the allowance is spent it is ordinary local work again.
@@ -70,5 +70,61 @@ func TestATaskWithAnAllowanceUsesTheCloudNow(t *testing.T) {
 	private := &queue.Task{Kind: queue.KindAgent, Cloud: "never", CloudOKUSD: 5}
 	if queue.CloudAllowed(private, cfg) {
 		t.Error("local-only stays local")
+	}
+}
+
+func TestAStandingOrdersAllowanceAndModel(t *testing.T) {
+	cfg := testkit.Home(t)
+	ergo := testkit.Spec("cloud-ergo", 4, true)
+	ergo.Vision = true
+	cfg.Models = []config.ModelSpec{testkit.Spec("small", 2, false), testkit.Spec("cloud-small", 2, true), ergo}
+	cfg.Standing = []config.StandingOrder{{Name: "s3", Enabled: true, OKUSD: 50, Model: "cloud-ergo"}}
+	busy := MachineState{Busy: true, Reasons: []string{inUse}}
+	batch := &queue.Task{ID: "b1", Kind: queue.KindData, Source: "standing:s3", Project: t.TempDir(), Stage: queue.StageExecute}
+
+	if al := queue.AllowanceOf(batch, cfg); al.ID != "standing:s3" || al.USD != 50 || al.Model != "cloud-ergo" {
+		t.Fatalf("the order's tasks share its allowance: %+v", al)
+	}
+	if s, _, _ := chooseModel(batch, cfg, busy, 1, true, true, 99); s == nil || s.Name != "cloud-ergo" {
+		t.Fatalf("the work is done on the order's model, now: %v", s)
+	}
+	understand := *batch
+	understand.Stage = queue.StageUnderstand
+	if s, _, _ := chooseModel(&understand, cfg, busy, 1, true, true, 0); s == nil || s.Name != "cloud-small" {
+		t.Errorf("the other stages pick their models as usual: %v", s)
+	}
+
+	// A project that keeps its data local stays local, allowance or not.
+	os.WriteFile(filepath.Join(batch.Project, ".machinefriends.json"), []byte(`{"cloud": "never"}`), 0644)
+	if queue.CloudAllowed(batch, cfg) {
+		t.Error("project cloud: never wins")
+	}
+	os.Remove(filepath.Join(batch.Project, ".machinefriends.json"))
+
+	spend(t, 48, "standing:s3")
+	if s, _, _ := chooseModel(batch, cfg, busy, 1, true, true, 0); s != nil {
+		t.Errorf("allowance spent: waits for the Mac again, got %v", s)
+	}
+	cfg.Standing[0].OKUSD = 0
+	if queue.AllowanceOf(batch, cfg).USD != 0 {
+		t.Error("ok NAME 0 takes it back")
+	}
+}
+
+func TestALightCommandRunsWhileYouUseTheMac(t *testing.T) {
+	cfg := testkit.Home(t)
+	cfg.Standing = []config.StandingOrder{{Name: "s3", Enabled: true}}
+	tick := &queue.Task{Kind: queue.KindCommand, Source: "standing:s3", Command: []string{"true"}}
+	inUseOnly := MachineState{Busy: true, Reasons: []string{inUse}}
+	battery := MachineState{Busy: true, Reasons: []string{inUse, "on battery"}}
+	if s, _, _ := chooseModel(tick, cfg, inUseOnly, 1, true, true, 0); s != nil {
+		t.Error("a chore's command waits for you to step away")
+	}
+	cfg.Standing[0].Light = true
+	if s, _, _ := chooseModel(tick, cfg, inUseOnly, 1, true, true, 0); s == nil {
+		t.Error("unless it is light")
+	}
+	if s, _, _ := chooseModel(tick, cfg, battery, 1, true, true, 0); s != nil {
+		t.Error("but not on battery")
 	}
 }

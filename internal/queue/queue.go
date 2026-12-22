@@ -511,38 +511,48 @@ func LoadProjectConfig(dir string) ProjectConfig {
 	return pc
 }
 
-// AllowanceOf finds the allowance a task may spend on cloud models apart
-// from the daily budget: its own, or that of the task it is part of. id is
-// the task that holds it; usd is 0 when there is none.
-func AllowanceOf(t *Task) (id string, usd float64) {
-	for n := 0; t != nil && n < 10; n++ {
-		if t.CloudOKUSD > 0 {
-			return t.ID, t.CloudOKUSD
+// Allowance is money a task may spend on cloud models apart from the daily
+// budget: its own (submit --ok, ok ID), that of the task it is part of, or
+// its standing order's (ok NAME), which all the order's tasks share.
+type Allowance struct {
+	ID    string  // who holds it: a task ID, or "standing:NAME"
+	USD   float64 // 0: none
+	Model string  // the model to work with while it lasts (a standing order's)
+}
+
+// AllowanceOf finds a task's allowance.
+func AllowanceOf(t *Task, cfg config.Config) Allowance {
+	for n, p := 0, t; p != nil && n < 10; n++ {
+		if p.CloudOKUSD > 0 {
+			return Allowance{ID: p.ID, USD: p.CloudOKUSD}
 		}
-		if t.Parent == "" {
+		if p.Parent == "" {
 			break
 		}
-		p, err := Read(t.Parent)
-		if err != nil {
-			break
-		}
-		t = p
+		p, _ = Read(p.Parent)
 	}
-	return "", 0
+	if name, ok := strings.CutPrefix(SourceOf(t), "standing:"); ok {
+		if o, ok := cfg.Order(name); ok && o.OKUSD > 0 && o.Enabled {
+			return Allowance{ID: "standing:" + name, USD: o.OKUSD, Model: o.Model}
+		}
+	}
+	return Allowance{}
 }
 
 // CloudAllowed decides whether a task may run on a cloud model: the task's
-// own setting wins, then an allowance (submit --ok, which says yes), then
-// the project's setting, then the global default.
+// own setting wins, then a project that keeps its data local, then an
+// allowance (which says yes), then the project's setting, then the global
+// default.
 func CloudAllowed(t *Task, cfg config.Config) bool {
 	if t.Kind == KindCommand {
 		return false
 	}
+	project := LoadProjectConfig(t.Project).Cloud
 	allowance := ""
-	if _, usd := AllowanceOf(t); usd > 0 {
+	if AllowanceOf(t, cfg).USD > 0 && !isLocal(project) {
 		allowance = "allow"
 	}
-	for _, v := range []string{t.Cloud, allowance, LoadProjectConfig(t.Project).Cloud, cfg.DefaultCloud} {
+	for _, v := range []string{t.Cloud, allowance, project, cfg.DefaultCloud} {
 		switch v {
 		case "never", "local", "local-only":
 			return false
@@ -552,6 +562,8 @@ func CloudAllowed(t *Task, cfg config.Config) bool {
 	}
 	return true
 }
+
+func isLocal(v string) bool { return v == "never" || v == "local" || v == "local-only" }
 
 // GitRoot returns the top of the git repository containing dir.
 func GitRoot(dir string) (string, error) {

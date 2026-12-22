@@ -72,7 +72,7 @@ func SampleMachine(cfg config.BusyConfig) MachineState {
 		st.FreeMemory = false
 	}
 	if cfg.PauseWhenActive && st.IdleSeconds >= 0 && st.IdleSeconds < cfg.ActiveMinutes*60 {
-		st.Reasons = append(st.Reasons, "you're using the computer")
+		st.Reasons = append(st.Reasons, inUse)
 	}
 	if cfg.PauseOnBattery && st.OnBattery {
 		st.Reasons = append(st.Reasons, "on battery")
@@ -83,6 +83,14 @@ func SampleMachine(cfg config.BusyConfig) MachineState {
 	}
 	st.Busy = len(st.Reasons) > 0
 	return st
+}
+
+// OnlyInUse reports whether the only thing keeping the Mac busy is that
+// someone is using it (no heavy app, battery or memory pressure).
+const inUse = "you're using the computer"
+
+func (st MachineState) OnlyInUse() bool {
+	return st.Busy && len(st.Reasons) == 1 && st.Reasons[0] == inUse
 }
 
 func (st MachineState) String() string {

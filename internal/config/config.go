@@ -209,6 +209,14 @@ type StandingOrder struct {
 	ShareAuto bool `json:"share_auto,omitempty"`
 	// Background: runs only when no other work wants the machine.
 	Background bool `json:"background,omitempty"`
+	// OKUSD: money of its own for cloud models, apart from the daily budget,
+	// shared by every task the order queues; they use the cloud rather than
+	// wait (machinefriends ok NAME 50). Model: the model they do the work
+	// with while that lasts. Light: its own command is light enough to run
+	// while you use the Mac (not on battery or under memory pressure).
+	OKUSD float64 `json:"ok_usd,omitempty"`
+	Model string  `json:"model,omitempty"`
+	Light bool    `json:"light,omitempty"`
 
 	Problem string `json:"-"` // why a chore couldn't be read (set by Orders)
 }
@@ -298,6 +306,17 @@ func (c Config) Orders() []StandingOrder {
 		out = append(out, r)
 	}
 	return out
+}
+
+// Order finds a standing order by name as config.json has it (what chore
+// set changed, without reading the chore's own manifest).
+func (c Config) Order(name string) (StandingOrder, bool) {
+	for _, o := range c.Standing {
+		if o.Name == name {
+			return o, true
+		}
+	}
+	return StandingOrder{}, false
 }
 
 // ExpandHome turns a leading ~ into the home folder.
@@ -412,8 +431,20 @@ func Load() (Config, error) {
 	if err != nil {
 		return c, err
 	}
+	// A list in the file replaces the default one. Unmarshalling into the
+	// default list would reuse its entries, so a field the file leaves out
+	// (say "vision": false, which isn't written) would keep the value of
+	// the default model at the same place.
+	defaults := c
+	c.Models, c.Standing = nil, nil
 	if err := json.Unmarshal(data, &c); err != nil {
 		return Default(), fmt.Errorf("%s: %w", Path(), err)
+	}
+	if c.Models == nil {
+		c.Models = defaults.Models
+	}
+	if c.Standing == nil {
+		c.Standing = defaults.Standing
 	}
 	return c, nil
 }

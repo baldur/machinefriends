@@ -371,6 +371,11 @@ local-only stays local. Write `--ok 5`, not `--ok $5`: the shell turns an
 unquoted `$5` into nothing. `show ID` shows what it spent; `status` shows
 allowances' spending next to the day's budget.
 
+A standing order can have an allowance too, shared by all its tasks:
+`machinefriends ok NAME 50`, with `chore set NAME model=cloud-ergo` for the
+model that does the work while it lasts (see chores.md, "When you want it
+done today").
+
 ## Privacy and safety
 
 - **Cloud use**: allowed by default (`default_cloud: "allow"`). Keep a task on

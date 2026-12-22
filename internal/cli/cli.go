@@ -97,8 +97,9 @@ const QueueHelp = `work queue:
                                          those decisions, per confidence and model
   machinefriends cancel ID               stop a task
   machinefriends retry ID [--stronger|--strength N|--ok USD]  run it again, optionally with a stronger model
-  machinefriends ok ID USD               let a task spend up to USD of its own on cloud models,
-                                         apart from the daily budget (ok ID 0 takes it back)
+  machinefriends ok ID|ORDER USD         let a task, or all of a standing order's work, spend up
+                                         to USD of its own on cloud models, apart from the daily
+                                         budget (ok ID 0 takes it back)
   machinefriends answer ID "text"        answer a task's question and queue it again
   machinefriends apply ID                apply a reviewed task's changes to the project (uncommitted);
                                          for a data task, run the project's "apply" command on its results
@@ -464,13 +465,15 @@ func describeTask(t *queue.Task) string {
 	fmt.Fprintf(&b, "%s%s%s  %s%s%s\n", ui.ColorBold, t.Title, ui.ColorReset, statusColor(t.Status), t.Status, ui.ColorReset)
 	fmt.Fprintf(&b, "  id %s · %s · project %s · priority %d\n", t.ID, t.Kind, t.Project, t.Priority)
 	fmt.Fprintf(&b, "  created %s (%s ago) · last changed %s\n", Stamp(t.Created), age(t.Created), Stamp(t.Updated))
-	if id, usd := queue.AllowanceOf(t); usd > 0 {
-		whose := ""
-		if id != t.ID {
-			whose = " (" + id + "'s)"
+	if cfg, _ := config.Load(); t.Kind != queue.KindCommand {
+		if al := queue.AllowanceOf(t, cfg); al.USD > 0 {
+			whose := ""
+			if al.ID != t.ID {
+				whose = " (" + strings.TrimPrefix(al.ID, "standing:") + "'s)"
+			}
+			fmt.Fprintf(&b, "  cloud allowance%s: %s spent of %s, apart from the daily budget\n", whose,
+				money(llm.AllowanceSpent(al.ID)), money(al.USD))
 		}
-		fmt.Fprintf(&b, "  cloud allowance%s: %s spent of %s, apart from the daily budget\n", whose,
-			money(llm.AllowanceSpent(id)), money(usd))
 	}
 	if t.Note != "" {
 		fmt.Fprintf(&b, "  note: %s\n", t.Note)
@@ -622,14 +625,19 @@ func Retry(args []string) error {
 // spent included; 0 takes it back.
 func OKCmd(args []string) error {
 	if len(args) != 2 {
-		return errors.New("usage: machinefriends ok ID USD   (e.g. ok 1221-0632 5; 0 takes it back)")
-	}
-	t, err := queue.Find(args[0])
-	if err != nil {
-		return err
+		return errors.New("usage: machinefriends ok ID|ORDER USD   (e.g. ok 1221-0632 5, ok s3-vault 50; 0 takes it back)")
 	}
 	usd, err := parseUSD(args[1])
 	if err != nil {
+		return err
+	}
+	t, err := queue.Find(args[0])
+	if err != nil {
+		if cfg, cerr := config.Load(); cerr == nil {
+			if _, ok := cfg.Order(args[0]); ok {
+				return Chore([]string{"set", args[0], fmt.Sprintf("ok=%g", usd)})
+			}
+		}
 		return err
 	}
 	if err := checkAllowance(t, usd); err != nil {
@@ -673,7 +681,9 @@ func setAllowance(id string, usd float64) (*queue.Task, error) {
 }
 
 func allowanceLine(t *queue.Task) string {
-	id, usd := queue.AllowanceOf(t)
+	cfg, _ := config.Load()
+	al := queue.AllowanceOf(t, cfg)
+	id, usd := al.ID, al.USD
 	return fmt.Sprintf("%s may spend up to %s of its own on cloud models (%s spent so far), apart from the daily budget; it uses them rather than wait",
 		t.ID, money(usd), money(llm.AllowanceSpent(id)))
 }

@@ -276,7 +276,7 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 		}
 		// A lease is another program's work: it can't be paused, which is
 		// why it has a time limit.
-		if !rt.cloud && !rt.lease && m.Busy && t.Control == "" {
+		if !rt.cloud && !rt.lease && m.Busy && t.Control == "" && !(lightCommand(cfg, t) && m.OnlyInUse()) {
 			w.logf("pausing %s: %s", id, m)
 			queue.Update(id, func(t *queue.Task) error { t.Control = "pause"; return nil })
 		}
@@ -414,7 +414,7 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	busyNote := "waiting: machine " + m.String()
 	if t.Kind == queue.KindCommand {
 		switch {
-		case m.Busy:
+		case m.Busy && !(lightCommand(cfg, t) && m.OnlyInUse()):
 			return nil, queue.StatusQueued, busyNote
 		case !localFree:
 			return nil, queue.StatusQueued, "waiting for the running local task"
@@ -435,9 +435,10 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 	budgetLeft := spent < cfg.Bedrock.DailyBudgetUSD*0.95
 	// A task with its own allowance (submit --ok) pays from it instead, and
 	// doesn't wait for the local model: it was asked for quickly.
-	allowanceID, allowance := queue.AllowanceOf(t)
+	al := queue.AllowanceOf(t, cfg)
+	allowance := al.USD
 	if allowance > 0 {
-		budgetLeft = llm.AllowanceSpent(allowanceID) < allowance*0.95
+		budgetLeft = llm.AllowanceSpent(al.ID) < allowance*0.95
 	}
 	budgetNote := "today's budget is spent"
 	if allowance > 0 {
@@ -527,6 +528,14 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 		return nil, queue.StatusBlocked, fmt.Sprintf("needs a model that can see images (strength %d+); set \"vision\": true on one in %s", minS, config.Path())
 	}
 
+	// A standing order's allowance may name the model to do the work with
+	// while it lasts.
+	if al.Model != "" && stage == queue.StageExecute && t.Model == "" && cloudOK && budgetLeft && cloudFree {
+		if p, ok := cfg.Spec(al.Model); ok && p.Cloud() && p.Strength >= minS && (!vision || p.Vision) && !avoided(p.Name) && fits(p) && usable(p) {
+			return &p, "", ""
+		}
+	}
+
 	// A role's preferred models come first whenever one can be used now.
 	if !pinOK {
 		for _, name := range cfg.RolePrefer(stage, t.Kind) {
@@ -593,6 +602,17 @@ func chooseModel(t *queue.Task, cfg config.Config, m MachineState, depth int, lo
 		note = "waiting for the local model (another task is running)"
 	}
 	return nil, queue.StatusQueued, note
+}
+
+// lightCommand reports whether a command task is a standing order's that
+// was set light: it may run while the person uses the Mac.
+func lightCommand(cfg config.Config, t *queue.Task) bool {
+	name, ok := strings.CutPrefix(queue.SourceOf(t), "standing:")
+	if !ok || t.Kind != queue.KindCommand {
+		return false
+	}
+	o, ok := cfg.Order(name)
+	return ok && o.Light
 }
 
 func (w *Worker) Start(t *queue.Task, spec config.ModelSpec) error {

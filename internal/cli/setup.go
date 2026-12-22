@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/baldur/machinefriends/internal/config"
+	"github.com/baldur/machinefriends/internal/llm"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/ui"
 	"github.com/baldur/machinefriends/internal/worker"
@@ -213,6 +214,11 @@ func Chore(args []string) error {
 				return err
 			}
 		}
+		if o.Model != "" {
+			if spec, ok := cfg.Spec(o.Model); !ok || !spec.Cloud() {
+				return fmt.Errorf("model: %q isn't a cloud model in %s (it is for spending the order's allowance)", o.Model, config.Path())
+			}
+		}
 		cfg.Standing[i] = o
 		if err := config.Save(cfg); err != nil {
 			return err
@@ -236,6 +242,12 @@ const choreSetHelp = `chore set NAME KEY=VALUE...
   every=MIN       minutes between runs
   at=HH:MM        once a day from this time instead
   priority=N      higher goes first (0 = the chore's own)
+  ok=USD          money of its own for cloud models, apart from the daily
+                  budget, shared by all its tasks: they use the cloud rather
+                  than wait (the same as machinefriends ok NAME USD)
+  model=NAME      the cloud model its tasks do the work with while ok lasts
+  light           its own command may run while you use the Mac (not on
+                  battery or under memory pressure)
   KEY=            back to what the chore itself says`
 
 // setOrder applies one chore set KEY=VALUE to an order's entry in
@@ -284,6 +296,19 @@ func setOrder(o *config.StandingOrder, kv string) error {
 		if val != "" {
 			o.IntervalMinutes = 0
 		}
+	case "ok":
+		n, err := parseUSD(val)
+		if val == "" {
+			n, err = 0, nil
+		}
+		if err != nil {
+			return fmt.Errorf("ok: %w", err)
+		}
+		o.OKUSD = n
+	case "model":
+		o.Model = val
+	case "light":
+		o.Light = val == "" && !strings.Contains(kv, "=") || val == "on" || val == "yes"
 	case "priority":
 		if val == "" {
 			o.Priority = 0
@@ -403,6 +428,16 @@ func sharingLine(o, raw config.StandingOrder, ol *worker.Outlook) string {
 	parts = append(parts, fmt.Sprintf("priority %d%s", o.Priority, mark(raw.Priority != 0)))
 	if raw.Chore != "" && (raw.IntervalMinutes > 0 || raw.At != "") {
 		parts = append(parts, "schedule (set)")
+	}
+	if raw.OKUSD > 0 {
+		c := "cloud " + money(llm.AllowanceSpent("standing:"+raw.Name)) + " of " + money(raw.OKUSD)
+		if raw.Model != "" {
+			c += " on " + raw.Model
+		}
+		parts = append(parts, c)
+	}
+	if raw.Light {
+		parts = append(parts, "light")
 	}
 	return strings.Join(parts, " · ")
 }

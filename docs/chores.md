@@ -47,6 +47,34 @@ is a commit in the chore's project. Anything you set in `config.json`
 [examples/chores/folder-labels](../examples/chores/folder-labels) is a
 complete chore in one short file: copy it and change it.
 
+## When you want it done today
+
+A chore's work normally waits for this Mac's models and for you to step
+away. To get through it faster, give the order money for cloud models:
+
+```sh
+machinefriends ok folder-labels 50                    # $50 of its own, apart from the daily budget
+machinefriends chore set folder-labels model=cloud-ergo light
+machinefriends ok folder-labels 0                     # back to normal
+```
+
+- `ok NAME USD` (or `chore set NAME ok=USD`) is money all the order's tasks
+  share; they use the cloud as soon as they would otherwise wait, and once
+  it is spent they carry on locally. `status` and `chore list` show what it
+  spent.
+- `model=NAME` is the cloud model that does the work (the execute step)
+  while the money lasts. Each task still goes through the same steps:
+  understanding and checking pick their models as usual, and a different
+  model at least as strong checks the result.
+- `light` lets the chore's own command (gathering, preparing batches) run
+  while you use the Mac; never on battery or under memory pressure.
+- A chore that keeps its data local by submitting with `--local-only` sees
+  `MF_CLOUD_OK` (the amount) in its environment when you have given the
+  order money, and may then leave `--local-only` off; it can also keep
+  several batches in flight then, since cloud tasks run side by side
+  (`worker.cloud_parallel` of them). A project with `"cloud": "never"` in
+  its `.machinefriends.json` stays local whatever you give it.
+
 ## The seam: files in, results out
 
 ```
@@ -141,7 +169,8 @@ backlog can't crowd out everything else. A chore with a defined end
 - **Item contents are data.** An email or web page can say anything; the
   closed vocabulary and the chore's own checks are what make that harmless.
 - **Private chores stay local**: `"cloud": "never"` in the chore's
-  `.machinefriends.json`.
+  `.machinefriends.json`, or `--local-only` on each task unless
+  `MF_CLOUD_OK` says you chose otherwise for this order.
 - **Credentials stay with the chore**, in the macOS keychain, or better,
   with an app that already signs in (Mail, Photos) that the chore drives
   through AppleScript or JavaScript for Automation. Never in MachineFriends'

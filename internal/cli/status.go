@@ -122,6 +122,10 @@ type orderView struct {
 	StuckSince  time.Time `json:"no_change_since,omitzero"`
 	Said        string    `json:"last_run_said,omitempty"`
 	Problem     string    `json:"problem,omitempty"`
+	CloudOKUSD  float64   `json:"cloud_ok_usd,omitempty"` // its own money for cloud models
+	CloudSpent  float64   `json:"cloud_ok_spent_usd,omitempty"`
+	CloudModel  string    `json:"cloud_model,omitempty"`
+	Light       bool      `json:"light,omitempty"`
 }
 
 func orderViews(cfg config.Config, tasks []*queue.Task, now time.Time) (views []orderView, other map[string]time.Duration, total time.Duration) {
@@ -191,6 +195,12 @@ func orderViews(cfg config.Config, tasks []*queue.Task, now time.Time) (views []
 			v.Held, v.Background, v.Aim, v.Ongoing, v.HoursLeft = ol.Held && o.Enabled, ol.Background, ol.Aim, ol.Ongoing, ol.HoursLeft
 			if ol.HoursLeft > 0 && ol.Aim > 0 && ordersTime > 0 {
 				v.DaysLeft = ol.HoursLeft / (ol.Aim * ordersTime.Hours())
+			}
+		}
+		if raw, ok := cfg.Order(o.Name); ok {
+			v.CloudOKUSD, v.CloudModel, v.Light = raw.OKUSD, raw.Model, raw.Light
+			if raw.OKUSD > 0 {
+				v.CloudSpent = llm.AllowanceSpent("standing:" + o.Name)
 			}
 		}
 		views = append(views, v)
@@ -356,6 +366,16 @@ func orderBlock(v orderView, now time.Time, w int) string {
 		machine += " · aim " + ui.ColorCyan + fmt.Sprintf("%d%%", int(100*v.Aim+0.5)) + ui.ColorReset
 	}
 	fmt.Fprintf(&b, "    %s\n", dim(machine))
+	if v.CloudOKUSD > 0 {
+		c := "cloud " + money(v.CloudSpent) + " of its own " + money(v.CloudOKUSD)
+		if v.CloudModel != "" {
+			c += " · works on " + v.CloudModel
+		}
+		if v.Light {
+			c += " · light"
+		}
+		fmt.Fprintf(&b, "    %s\n", ui.ColorCyan+c+ui.ColorReset)
+	}
 
 	// How it is really going.
 	var notes []string

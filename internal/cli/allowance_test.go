@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/testkit"
 )
@@ -57,5 +59,33 @@ func TestOKLetsATaskSpendItsOwnMoney(t *testing.T) {
 	queue.Update(task.ID, func(t *queue.Task) error { t.Cloud = "never"; return nil })
 	if err := OKCmd([]string{task.ID, "5"}); err == nil || !strings.Contains(err.Error(), "local-only") {
 		t.Errorf("a local-only task can't be given money: %v", err)
+	}
+}
+
+func TestOKForAStandingOrder(t *testing.T) {
+	cfg := testkit.Home(t)
+	cfg.Models = []config.ModelSpec{testkit.Spec("small", 2, false), testkit.Spec("cloud-ergo", 4, true)}
+	cfg.Standing = []config.StandingOrder{{Name: "s3", Enabled: true, Command: []string{"true"}, Project: t.TempDir()}}
+	config.Save(cfg)
+	if err := OKCmd([]string{"s3", "50"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Chore([]string{"set", "s3", "model=small"}); err == nil {
+		t.Error("the order's model is a cloud model")
+	}
+	if err := Chore([]string{"set", "s3", "model=cloud-ergo", "light"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = config.Load()
+	if o, _ := cfg.Order("s3"); o.OKUSD != 50 || o.Model != "cloud-ergo" || !o.Light {
+		t.Fatalf("ok NAME and chore set: %+v", o)
+	}
+	if s := choreListText(cfg, nil, time.Now()); !strings.Contains(s, "cloud $0.00 of $50.00 on cloud-ergo") || !strings.Contains(s, "light") {
+		t.Errorf("chore list shows it:\n%s", s)
+	}
+	Chore([]string{"set", "s3", "ok=", "model=", "light="})
+	cfg, _ = config.Load()
+	if o, _ := cfg.Order("s3"); o.OKUSD != 0 || o.Model != "" || o.Light {
+		t.Errorf("KEY= clears: %+v", o)
 	}
 }
