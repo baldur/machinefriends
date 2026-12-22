@@ -47,6 +47,7 @@ type CodeTurnSpec struct {
 	Options  map[string]any `json:"options,omitempty"`
 	Native   bool           `json:"native"`
 	MaxTurns int            `json:"max_turns"`
+	Think    string         `json:"think,omitempty"`
 }
 
 // CodeEvent is one line of a code turn's output, read by the REPL.
@@ -193,7 +194,7 @@ func RunCodeTurn(spec CodeTurnSpec, message string, out io.Writer) error {
 	}
 
 	a := agent.NewAgent(spec.Model, spec.NumCtx)
-	a.Name, a.Stream, a.Native = spec.Slot, true, spec.Native
+	a.Name, a.Stream, a.Native, a.Think = spec.Slot, true, spec.Native, spec.Think
 	if spec.MaxTurns > 0 {
 		a.MaxTurns = spec.MaxTurns
 	}

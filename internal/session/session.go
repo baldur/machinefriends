@@ -424,6 +424,7 @@ type savedSlot struct {
 	Options  map[string]any `json:"options,omitempty"`
 	Messages []llm.Message  `json:"messages"`
 	Code     string         `json:"code,omitempty"`
+	Think    string         `json:"think,omitempty"`
 }
 
 type savedSession struct {
@@ -441,7 +442,7 @@ func (s *Session) Save() error {
 	s.Mu.Lock()
 	out := savedSession{Targets: s.Targets, Shared: s.Shared, Log: s.Log, View: s.View}
 	for _, a := range s.Slots {
-		out.Slots = append(out.Slots, savedSlot{a.Name, a.Model, a.Mode, a.System, a.NumCtx, a.Options, a.Messages, a.Code})
+		out.Slots = append(out.Slots, savedSlot{a.Name, a.Model, a.Mode, a.System, a.NumCtx, a.Options, a.Messages, a.Code, a.Think})
 	}
 	s.Mu.Unlock()
 	data, err := json.MarshalIndent(out, "", "  ")
@@ -467,7 +468,7 @@ func (s *Session) Load(template *agent.Agent) error {
 	}
 	var slots []*agent.Agent
 	for _, ss := range in.Slots {
-		a := &agent.Agent{Name: ss.Name, Model: ss.Model, Mode: ss.Mode, System: ss.System, NumCtx: ss.NumCtx, Code: ss.Code,
+		a := &agent.Agent{Name: ss.Name, Model: ss.Model, Mode: ss.Mode, System: ss.System, NumCtx: ss.NumCtx, Code: ss.Code, Think: ss.Think,
 			Options: ss.Options, MaxTurns: template.MaxTurns, Stream: template.Stream, Native: template.Native}
 		if a.Options == nil {
 			a.Options = map[string]any{}

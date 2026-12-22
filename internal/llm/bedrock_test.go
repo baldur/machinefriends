@@ -44,7 +44,8 @@ type fakeBedrock struct {
 	mu     sync.Mutex
 	calls  []*bedrockruntime.ConverseInput
 	reply  string
-	noTemp bool // refuse temperature, like Amazon Ergo
+	reason string // reasoning before the reply, like a reasoning model
+	noTemp bool   // refuse temperature, like Amazon Ergo
 }
 
 func (f *fakeBedrock) Converse(ctx context.Context, in *bedrockruntime.ConverseInput, _ ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseOutput, error) {
@@ -54,9 +55,14 @@ func (f *fakeBedrock) Converse(ctx context.Context, in *bedrockruntime.ConverseI
 	if f.noTemp && in.InferenceConfig != nil && in.InferenceConfig.Temperature != nil {
 		return nil, errors.New("operation error Bedrock Runtime: Converse, ValidationException: This model doesn't support the temperature field. Remove temperature and try again.")
 	}
+	content := []types.ContentBlock{&types.ContentBlockMemberText{Value: f.reply}}
+	if f.reason != "" {
+		content = append([]types.ContentBlock{&types.ContentBlockMemberReasoningContent{
+			Value: &types.ReasoningContentBlockMemberReasoningText{Value: types.ReasoningTextBlock{Text: aws.String(f.reason)}}}}, content...)
+	}
 	return &bedrockruntime.ConverseOutput{
 		Output: &types.ConverseOutputMemberMessage{Value: types.Message{Role: types.ConversationRoleAssistant,
-			Content: []types.ContentBlock{&types.ContentBlockMemberText{Value: f.reply}}}},
+			Content: content}},
 		Usage: &types.TokenUsage{InputTokens: aws.Int32(1000), OutputTokens: aws.Int32(500)},
 	}, nil
 }
@@ -184,5 +190,16 @@ func TestATaskPaysFromItsOwnAllowance(t *testing.T) {
 	}
 	if len(f.calls) != 1 {
 		t.Errorf("refused calls never reach Bedrock: %d calls", len(f.calls))
+	}
+}
+
+func TestABedrockReasoningModelsThinkingComesApart(t *testing.T) {
+	testHome(t)
+	f := useFakeBedrock(t, "No.")
+	f.reason = "91 = 7 x 13"
+	reply, _, err := Complete(context.Background(), ChatRequest{Model: "bedrock:openai.gpt-oss-120b-1:0",
+		Messages: []Message{{Role: "user", Content: "is 91 prime?"}}}, nil)
+	if err != nil || reply.Content != "No." || reply.Thinking != "91 = 7 x 13" {
+		t.Errorf("the reasoning is apart from the answer: %+v %v", reply, err)
 	}
 }

@@ -121,7 +121,7 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 		return Message{}, Stats{}, err
 	}
 	start := time.Now()
-	var text strings.Builder
+	var text, thinking strings.Builder
 	var inTok, outTok int
 	var firstToken time.Time
 
@@ -140,8 +140,13 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 		}
 		if m, ok := out.Output.(*types.ConverseOutputMemberMessage); ok {
 			for _, b := range m.Value.Content {
-				if t, ok := b.(*types.ContentBlockMemberText); ok {
+				switch t := b.(type) {
+				case *types.ContentBlockMemberText:
 					text.WriteString(t.Value)
+				case *types.ContentBlockMemberReasoningContent:
+					if r, ok := t.Value.(*types.ReasoningContentBlockMemberReasoningText); ok {
+						thinking.WriteString(aws.ToString(r.Value.Text))
+					}
 				}
 			}
 		}
@@ -166,12 +171,22 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 		for ev := range stream.Events() {
 			switch v := ev.(type) {
 			case *types.ConverseStreamOutputMemberContentBlockDelta:
-				if d, ok := v.Value.Delta.(*types.ContentBlockDeltaMemberText); ok && d.Value != "" {
-					if firstToken.IsZero() {
-						firstToken = time.Now()
+				switch d := v.Value.Delta.(type) {
+				case *types.ContentBlockDeltaMemberText:
+					if d.Value != "" {
+						if firstToken.IsZero() {
+							firstToken = time.Now()
+						}
+						text.WriteString(d.Value)
+						onToken(d.Value)
 					}
-					text.WriteString(d.Value)
-					onToken(d.Value)
+				case *types.ContentBlockDeltaMemberReasoningContent:
+					if r, ok := d.Value.(*types.ReasoningContentBlockDeltaMemberText); ok && r.Value != "" {
+						thinking.WriteString(r.Value)
+						if req.OnThinking != nil {
+							req.OnThinking(r.Value)
+						}
+					}
 				}
 			case *types.ConverseStreamOutputMemberMetadata:
 				if u := v.Value.Usage; u != nil {
@@ -200,7 +215,7 @@ func bedrockChat(ctx context.Context, req ChatRequest, onToken func(string)) (Me
 		stats.PromptTime = firstToken.Sub(start)
 	}
 	recordSpend(modelID, inTok, outTok, stats.Cost)
-	return Message{Role: "assistant", Content: text.String()}, stats, nil
+	return Message{Role: "assistant", Content: text.String(), Thinking: thinking.String()}, stats, nil
 }
 
 func bedrockError(ctx context.Context, err error) error {

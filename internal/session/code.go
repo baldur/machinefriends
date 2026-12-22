@@ -94,7 +94,7 @@ func (s *Session) codeTurn(ctx context.Context, a *agent.Agent, text string) (re
 	}
 	saveCodeConversation(cs.ID, a) // the slot's conversation is the one that counts (/clear, --resume)
 	spec := worker.CodeTurnSpec{ID: cs.ID, Slot: a.Name, Model: a.Model, NumCtx: a.NumCtx, Options: a.Options,
-		Native: a.Native, MaxTurns: a.MaxTurns}
+		Native: a.Native, MaxTurns: a.MaxTurns, Think: a.Think}
 	var end worker.CodeEvent
 	err = runCodeTurn(ctx, spec, text, func(e worker.CodeEvent) {
 		switch e.Type {

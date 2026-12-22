@@ -34,6 +34,9 @@ type Message struct {
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"` // native tool calling (assistant)
 	ToolName  string     `json:"tool_name,omitempty"`  // native tool calling (tool result)
 	Images    []string   `json:"images,omitempty"`     // base64 images for vision models (Ollama's field name)
+	// Thinking is a reasoning model's thinking before its reply, returned
+	// with it for logs; it is never sent back to a model.
+	Thinking string `json:"thinking,omitempty"`
 }
 
 type ToolCall struct {
@@ -101,6 +104,26 @@ type ChatRequest struct {
 	Messages []Message
 	Options  map[string]any // temperature, top_p, num_ctx, ...
 	Tools    []any          // native tool calling, or nil
+	// Think: "" the model's own default, "on", or "off" (for a reasoning
+	// model: answer without thinking first, which is faster).
+	Think string
+	// OnThinking, when set with streaming, gets the thinking as it arrives.
+	OnThinking func(string)
+}
+
+// withoutThinking is the messages as sent: earlier thinking isn't.
+func withoutThinking(in []Message) []Message {
+	for _, m := range in {
+		if m.Thinking != "" {
+			out := make([]Message, len(in))
+			for i, m := range in {
+				m.Thinking = ""
+				out[i] = m
+			}
+			return out
+		}
+	}
+	return in
 }
 
 // chat sends one request to Ollama and returns the assistant message. If
@@ -109,12 +132,20 @@ type ChatRequest struct {
 func chat(ctx context.Context, req ChatRequest, onToken func(string)) (Message, Stats, error) {
 	body := map[string]any{
 		"model":    req.Model,
-		"messages": req.Messages,
+		"messages": withoutThinking(req.Messages),
 		"stream":   onToken != nil,
 		"options":  req.Options,
 	}
 	if len(req.Tools) > 0 {
 		body["tools"] = req.Tools
+	}
+	switch req.Think {
+	case "off":
+		body["think"] = false // harmless for a model that doesn't think
+	case "on":
+		if info, err := FetchModelInfo(ctx, req.Model); err == nil && info.Thinking {
+			body["think"] = true // asking one that can't is an error
+		}
 	}
 	jsonData, err := json.Marshal(body)
 	if err != nil {
@@ -160,7 +191,7 @@ func chat(ctx context.Context, req ChatRequest, onToken func(string)) (Message, 
 	}
 
 	reply := Message{Role: "assistant"}
-	var full strings.Builder
+	var full, thinking strings.Builder
 	var stats Stats
 	if n, ok := req.Options["num_ctx"].(int); ok {
 		stats.NumCtx = n
@@ -178,6 +209,12 @@ func chat(ctx context.Context, req ChatRequest, onToken func(string)) (Message, 
 		}
 		if c.Error != "" {
 			return Message{}, stats, fmt.Errorf("ollama: %s", c.Error)
+		}
+		if c.Message.Thinking != "" {
+			thinking.WriteString(c.Message.Thinking)
+			if onToken != nil && req.OnThinking != nil {
+				req.OnThinking(c.Message.Thinking)
+			}
 		}
 		if c.Message.Content != "" {
 			full.WriteString(c.Message.Content)
@@ -202,6 +239,7 @@ func chat(ctx context.Context, req ChatRequest, onToken func(string)) (Message, 
 		return Message{}, stats, fmt.Errorf("ollama: reading response: %w", err)
 	}
 	reply.Content = full.String()
+	reply.Thinking = thinking.String()
 	recordTokens(req.Model, stats)
 	return reply, stats, nil
 }
@@ -216,6 +254,7 @@ type ModelInfo struct {
 	Family        string
 	Size          string // e.g. "30.5B"
 	Quant         string // e.g. "Q4_K_M"
+	Thinking      bool   // a reasoning model: it can think before answering
 }
 
 var modelInfoCache sync.Map // model name -> ModelInfo
@@ -270,7 +309,8 @@ func FetchModelInfo(ctx context.Context, model string) (ModelInfo, error) {
 			ParameterSize     string `json:"parameter_size"`
 			QuantizationLevel string `json:"quantization_level"`
 		} `json:"details"`
-		ModelInfo map[string]any `json:"model_info"`
+		ModelInfo    map[string]any `json:"model_info"`
+		Capabilities []string       `json:"capabilities"`
 	}
 	if err := getJSON(ctx, http.MethodPost, "/api/show", map[string]any{"model": model}, &resp); err != nil {
 		return ModelInfo{}, err
@@ -280,6 +320,9 @@ func FetchModelInfo(ctx context.Context, model string) (ModelInfo, error) {
 		Family: resp.Details.Family,
 		Size:   resp.Details.ParameterSize,
 		Quant:  resp.Details.QuantizationLevel,
+	}
+	for _, c := range resp.Capabilities {
+		info.Thinking = info.Thinking || c == "thinking"
 	}
 	for k, v := range resp.ModelInfo {
 		if strings.HasSuffix(k, ".context_length") {

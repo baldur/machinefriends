@@ -110,9 +110,18 @@ func ApplySettings(a *Agent, settings []Setting) error {
 			a.NumCtx = n
 		case "mode":
 			if !IsMode(s.Value) {
-				return fmt.Errorf("mode is chat, guide or agent, got %q", s.Value)
+				return fmt.Errorf("mode is chat, guide, agent or code, got %q", s.Value)
 			}
 			a.Mode = s.Value
+		case "think":
+			switch v := strings.ToLower(s.Value); v {
+			case "on", "off", "hide":
+				a.Think = v
+			case "default", "auto":
+				a.Think = ""
+			default:
+				return fmt.Errorf("think is on, off or hide (or default), got %q", s.Value)
+			}
 		default:
 			p, ok := LookupParam(s.Key)
 			if !ok {
@@ -158,10 +167,13 @@ func EffectiveParams(a *Agent) []ParamView {
 // set are highlighted, model defaults are dimmed.
 func ParamLine(a *Agent) string {
 	views := EffectiveParams(a)
-	if len(views) == 0 {
+	if len(views) == 0 && a.Think == "" {
 		return ui.ColorDim + "model defaults" + ui.ColorReset
 	}
 	var parts []string
+	if a.Think != "" {
+		parts = append(parts, ui.ColorCyan+"think "+a.Think+ui.ColorReset)
+	}
 	for _, v := range views {
 		if v.Source == "slot" {
 			parts = append(parts, ui.ColorCyan+v.Def.short+" "+v.Value+ui.ColorReset)

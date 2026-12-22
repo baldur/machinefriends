@@ -49,6 +49,15 @@ by side and one window with the slot you talk to; there **f4** moves to the
 next slot. The choice is kept with the session. With `--resume` the earlier
 conversations are back in their columns.
 
+**Thinking.** Reasoning models (qwen4, gemma4, gpt-oss, DeepSeek-R1, Amazon
+Ergo...) think before they answer. Their thinking streams into the column in
+dim text above the answer; it isn't kept in the conversation, sent back to
+the model, or copied with `/copy`. `/set think=off` makes a reasoning model
+answer without thinking (much faster), `think=hide` lets it think without
+showing it, `think=on` asks for thinking, and `/unset think` goes back to
+the model's default. `/params` says whether a slot's model can think.
+Queued tasks keep their models' thinking in their logs.
+
 **Coding live with a model** (like opencode, but in its own worktree):
 `/mode main code` makes a slot a coding agent you talk to. Its first
 message makes a git worktree on branch `mf/code-…` from your last commit

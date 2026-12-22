@@ -119,6 +119,7 @@ type Agent struct {
 	LastStats llm.Stats
 	Seen      map[string]bool // files read or written in this conversation
 	Code      string          // code mode: the code session (its worktree and branch), "" until the first message
+	Think     string          // a reasoning model's thinking: "" its default (shown), "on", "off" (answers without), "hide" (thinks, not shown)
 
 	// Unattended work (queued tasks). All optional.
 	Unattended  bool                                     // nobody is watching: nudge instead of waiting for the user
@@ -157,8 +158,12 @@ func (a *Agent) Reset() {
 }
 
 func (a *Agent) Add(m llm.Message) {
-	a.Messages = append(a.Messages, m)
 	entry := map[string]any{"type": "message", "slot": a.Name, "model": a.Model, "role": m.Role, "content": m.Content}
+	if m.Thinking != "" {
+		entry["thinking"] = m.Thinking // in the event log, but not the conversation: it is never sent back
+		m.Thinking = ""
+	}
+	a.Messages = append(a.Messages, m)
 	if len(m.ToolCalls) > 0 {
 		entry["tool_calls"] = m.ToolCalls
 	}
@@ -373,19 +378,38 @@ func (a *Agent) Call(ctx context.Context, messages []llm.Message, toolDefs []any
 		messages = messages[1:] // no system prompt: let the model's default apply
 	}
 	stop := spinner(a.Name, "thinking")
-	var onToken func(string)
+	var onToken, onThinking func(string)
 	if stream {
-		first := true
+		first, thought := true, false
 		onToken = func(t string) {
 			if first {
 				stop()
 				ui.Current.SlotStatus(a.Name, "writing...")
 				first = false
+				if thought {
+					ui.Current.SlotText(a.Name, "\n\n") // the answer starts below the thinking
+				}
 			}
 			ui.Current.SlotText(a.Name, t)
 		}
+		if a.Think != "hide" && a.Think != "off" {
+			onThinking = func(t string) {
+				if !thought {
+					stop()
+					ui.Current.SlotStatus(a.Name, "thinking...")
+					ui.Current.SlotText(a.Name, ui.ColorDim+"thinking: "+ui.ColorReset)
+					thought = true
+				}
+				ui.Current.SlotText(a.Name, ui.ColorDim+t+ui.ColorReset)
+			}
+		}
 	}
-	reply, stats, err := llm.Complete(ctx, llm.ChatRequest{Model: a.Model, Messages: messages, Options: optionsFor(a), Tools: toolDefs}, onToken)
+	think := a.Think
+	if think == "hide" {
+		think = ""
+	}
+	reply, stats, err := llm.Complete(ctx, llm.ChatRequest{Model: a.Model, Messages: messages, Options: optionsFor(a), Tools: toolDefs,
+		Think: think, OnThinking: onThinking}, onToken)
 	stop()
 	ui.Current.SlotStatus(a.Name, "")
 	if err != nil {

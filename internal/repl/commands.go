@@ -11,6 +11,7 @@ import (
 
 	"github.com/baldur/machinefriends/internal/agent"
 	"github.com/baldur/machinefriends/internal/cli"
+	"github.com/baldur/machinefriends/internal/config"
 	"github.com/baldur/machinefriends/internal/llm"
 	"github.com/baldur/machinefriends/internal/queue"
 	"github.com/baldur/machinefriends/internal/session"
@@ -37,7 +38,7 @@ func init() {
 		"fork":    {"/fork SLOT NAME [k=v..]", "copy a slot with its conversation, e.g. /fork main cold temp=0.1", cmdFork},
 		"rm":      {"/rm SLOT", "remove a slot", cmdRemove},
 		"use":     {"/use SLOT.. | all", "set which slots get messages without @names", cmdUse},
-		"set":     {"/set [SLOT|all] k=v..", "change settings (temp, top_p, top_k, seed, ctx, model, mode...)", cmdSet},
+		"set":     {"/set [SLOT|all] k=v..", "change settings (temp, top_p, top_k, seed, ctx, model, mode, think=on|off|hide...)", cmdSet},
 		"unset":   {"/unset [SLOT|all] KEY..", "go back to the model's default for a setting", cmdUnset},
 		"mode":    {"/mode [SLOT] chat|guide|agent|code", "chat; guide: knows MachineFriends, reads files; agent: messages become worklist tasks; code: codes with you live in its own worktree", cmdMode},
 		"changes": {"/changes [SLOT]", "what a code slot changed that you haven't applied", codeCmd(session.CodeChanges)},
@@ -349,7 +350,7 @@ func cmdSet(s *session.Session, args []string) bool {
 }
 
 func cmdUnset(s *session.Session, args []string) bool {
-	isKey := func(arg string) bool { _, ok := agent.LookupParam(arg); return ok }
+	isKey := func(arg string) bool { _, ok := agent.LookupParam(arg); return ok || arg == "think" }
 	slots, keys, err := slotArgs(s, args, isKey)
 	if err != nil {
 		errorf("%v", err)
@@ -361,6 +362,10 @@ func cmdUnset(s *session.Session, args []string) bool {
 	}
 	for _, a := range slots {
 		for _, k := range keys {
+			if k == "think" {
+				a.Think = ""
+				continue
+			}
 			p, _ := agent.LookupParam(k)
 			delete(a.Options, p.Name)
 		}
@@ -452,6 +457,14 @@ func cmdParams(s *session.Session, args []string) bool {
 		}
 		ui.Say("\n  %-18s %-9s %-9s %s\n", "setting", "yours", "model", "what it does")
 		ui.Say("  %-18s %-9s %-9s %s\n", "num_ctx (ctx)", llm.Kilo(a.NumCtx), "-", "context window in tokens; memory grows with it")
+		think, can := "-", "no"
+		if a.Think != "" {
+			think = a.Think
+		}
+		if info.Thinking || config.IsBedrock(a.Model) {
+			can = "can"
+		}
+		ui.Say("  %-18s %-9s %-9s %s\n", "think", think, can, "a reasoning model's thinking: shown dimmed (default), off (answers without; faster), hide (thinks, not shown)")
 		for _, p := range agent.KnownParams {
 			mine, model := "-", "-"
 			if v, ok := a.Options[p.Name]; ok {
