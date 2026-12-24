@@ -84,6 +84,37 @@ func TestDataTaskPerItem(t *testing.T) {
 	}
 }
 
+func TestTheEvaluatorMayNameItemsByTheirHeading(t *testing.T) {
+	sample := []string{"a.txt", "b.txt", "c.txt"}
+	for name, want := range map[string]string{
+		"b.txt": "b.txt", "ITEM 2: b.txt": "b.txt", "item 3": "c.txt", "1": "a.txt",
+		"ITEM 3: a.txt": "c.txt", // the number is what it was shown; the name it may copy wrong
+		"ITEM 9: b.txt": "b.txt", "made-up.txt": "made-up.txt", "3.jpg": "3.jpg"} {
+		if got := sampledItem(name, sample); got != want {
+			t.Errorf("%q: %q, want %q", name, got, want)
+		}
+	}
+	// The whole way: judgements named by heading count, so the correct items
+	// are kept and only the wrong one is done again.
+	got, _ := runData(t, &queue.Task{Prompt: "classify the sentiment of each review", Rigor: "quick",
+		Schema: map[string]string{"sentiment": "positive|negative|neutral"}}, reviews,
+		msg(`{"decision":"accept","confidence":0.9,"contract":{"goal":"label each review","mode":"whole"}}`),
+		msg(`{"sentiment": "positive"}`), msg(`{"sentiment": "negative"}`), msg(`{"sentiment": "neutral"}`),
+		msg(`{"items":[{"item":"ITEM 1: a.txt","correct":true},{"item":"ITEM 2: b.txt","correct":true},{"item":"ITEM 3: c.txt","correct":true}],"summary":"all right"}`),
+	)
+	if got.Verdict != queue.VerdictAccepted || !strings.Contains(strings.Join(got.Evidence, " "), "3 sampled items: 3 correct") {
+		t.Errorf("%s %v", got.Verdict, got.Evidence)
+	}
+}
+
+func TestOneBrokenJudgementKeepsTheRest(t *testing.T) {
+	// As a local model wrote it: one entry is not JSON.
+	j := salvageJudgement(`{"items": [{"item": "a.txt", "correct": true, "why": "fine"}, {"item": "b.txt_dup": null, "item": "b.txt", "correct": false, "why": "x"}, {"item": "c.txt", "correct": false, "why": "wrong date"}], "summary": "two \"checked\""}`)
+	if len(j.Items) != 2 || j.Items[0].Item != "a.txt" || !j.Items[0].Correct || j.Items[1].Item != "c.txt" || j.Summary != `two "checked"` {
+		t.Errorf("%+v", j)
+	}
+}
+
 func TestDataTaskSecondPassAgreement(t *testing.T) {
 	got, _ := runData(t, &queue.Task{Prompt: "classify", Rigor: "thorough", Assessed: true,
 		Contract: &queue.Contract{Goal: "classify", Mode: "per_item", Fields: map[string]string{"sentiment": "positive|negative|neutral"}}}, reviews,

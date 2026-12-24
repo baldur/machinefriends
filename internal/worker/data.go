@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -538,6 +540,53 @@ func runWholeData(ctx context.Context, t *queue.Task, spec config.ModelSpec, opt
 
 // --- evaluating per-item results ---
 
+// itemHeading is how an evaluator often names an item: the heading it was
+// shown ("ITEM 2: b.txt"), or only its number ("2", "item 2").
+var itemHeading = regexp.MustCompile(`(?i)^\s*(?:item\s*(\d+)\s*(?:[:.)\-–—]\s*(.*?))?|(\d+))\s*$`)
+
+// sampledItem is the sampled item an evaluator's name refers to. The
+// number in a heading wins over the name after it: models copy the number
+// from the heading but sometimes the wrong name.
+func sampledItem(name string, sample []string) string {
+	if slices.Contains(sample, name) {
+		return name
+	}
+	m := itemHeading.FindStringSubmatch(name)
+	if m == nil {
+		return name
+	}
+	if n, err := strconv.Atoi(m[1] + m[3]); err == nil && n >= 1 && n <= len(sample) {
+		return sample[n-1]
+	}
+	return m[2]
+}
+
+var (
+	reItemObject = regexp.MustCompile(`\{[^{}]*"item"\s*:[^{}]*\}`)
+	reSummary    = regexp.MustCompile(`"summary"\s*:\s*("(?:[^"\\]|\\.)*")`)
+)
+
+// salvageJudgement reads the item judgements that are well formed out of a
+// reply whose JSON as a whole is not.
+func salvageJudgement(reply string) sampleJudgement {
+	var j sampleJudgement
+	reply = agent.ReThink.ReplaceAllString(reply, "")
+	for _, m := range reItemObject.FindAllString(reply, -1) {
+		var it struct {
+			Item    string `json:"item"`
+			Correct bool   `json:"correct"`
+			Why     string `json:"why"`
+		}
+		if json.Unmarshal([]byte(m), &it) == nil && it.Item != "" {
+			j.Items = append(j.Items, it)
+		}
+	}
+	if m := reSummary.FindStringSubmatch(reply); m != nil {
+		_ = json.Unmarshal([]byte(m[1]), &j.Summary)
+	}
+	return j
+}
+
 type sampleJudgement struct {
 	Items []struct {
 		Item    string `json:"item"`
@@ -668,7 +717,9 @@ func runEvaluateItems(ctx context.Context, t *queue.Task, spec config.ModelSpec,
 				msg.Images = append(msg.Images, img)
 				fmt.Fprintf(&b, "ITEM %d: %s (attached image %d)\nRESULT: %s\n\n", i+1, it, len(msg.Images), result)
 			} else {
-				fmt.Fprintf(&b, "ITEM %d: %s\n```\n%s\n```\nRESULT: %s\n\n", i+1, it, readText(t, it, 3000), result)
+				// The same text the item was done from: a checker that sees less
+				// marks what it can't see as invented.
+				fmt.Fprintf(&b, "ITEM %d: %s\n```\n%s\n```\nRESULT: %s\n\n", i+1, it, readText(t, it, maxItemChars), result)
 			}
 		}
 		b.WriteString(`Reply with JSON only:
@@ -682,7 +733,10 @@ func runEvaluateItems(ctx context.Context, t *queue.Task, spec config.ModelSpec,
 		if err != nil {
 			return plain(errorOutcome(ctx, err))
 		}
-		readable = parseJSONReply(reply.Content, &j) && len(j.Items) > 0
+		if !parseJSONReply(reply.Content, &j) {
+			j = salvageJudgement(reply.Content) // one broken entry shouldn't cost the rest
+		}
+		readable = len(j.Items) > 0
 	} else {
 		j.Summary = "every item was already checked and judged correct"
 	}
@@ -693,7 +747,9 @@ func runEvaluateItems(ctx context.Context, t *queue.Task, spec config.ModelSpec,
 	correct, judged := 0, 0
 	var problems []string
 	redo := map[string]bool{} // items to do again
-	for _, it := range j.Items {
+	for i := range j.Items {
+		it := &j.Items[i]
+		it.Item = sampledItem(it.Item, sample)
 		if !inSample[it.Item] {
 			continue // a name the evaluator made up
 		}
