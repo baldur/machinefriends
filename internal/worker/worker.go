@@ -58,6 +58,7 @@ type RunningTask struct {
 	cloud   bool
 	adopted bool // started by an earlier worker; watched by polling its pid
 	lease   bool // a lease: the client's own process, watched by its pid
+	light   bool // a light chore's command: runs no model, takes no local slot
 }
 
 type exitMsg struct {
@@ -340,19 +341,22 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 	share, background := sharing(Outlooks(cfg, tasks, now))
 	orderWaiting(waiting, MachineTime(cfg, tasks, now.Add(-24*time.Hour), now), share, background, now)
 
-	local, cloud := 0, 0
+	var use localUse
+	cloud := 0
 	for _, rt := range w.Running {
 		if rt.cloud {
 			cloud++
 		} else {
-			local++
+			use.addRunning(rt)
 		}
 	}
 	spent := llm.DailySpent()
 	started := 0
 	for i, t := range waiting {
 		depth := len(waiting) - i // tasks waiting, this one included
-		spec, status, note := chooseModel(t, cfg, m, depth, local < cfg.Worker.LocalParallel,
+		light := lightCommand(cfg, t)
+		localFree := use.free(cfg, t, light)
+		spec, status, note := chooseModel(t, cfg, m, depth, localFree,
 			cloud < cfg.Worker.CloudParallel, spent)
 		if spec == nil {
 			w.SetNote(t, status, note)
@@ -361,13 +365,15 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 		if t.Kind == queue.KindLease {
 			if w.grantLease(t, m) {
 				started++
-				local++
+				use.slots++ // a lease runs its own model
+				use.models++
 			}
 			continue
 		}
-		if t.Kind == queue.KindCommand {
+		if t.Kind == queue.KindCommand && !light {
 			// The command may run its own model (and may check that no
-			// other model is loaded), so make room first.
+			// other model is loaded), so make room first. No local model
+			// task is running (localFree above), so nothing is cut off.
 			w.unloadModels("before " + t.Title)
 		}
 		if !spec.Cloud() && t.Kind != queue.KindCommand && !ollamaUp() {
@@ -383,11 +389,47 @@ func (w *Worker) schedule(cfg config.Config, m MachineState) int {
 		started++
 		if spec.Cloud() {
 			cloud++
-		} else {
-			local++
+			continue
+		}
+		if rt := w.Running[t.ID]; rt != nil {
+			rt.light = light
+			use.addRunning(rt)
 		}
 	}
 	return started
+}
+
+// localUse counts what runs locally. A light chore's command (gathering,
+// preparing batches) runs no model and takes no local slot. Any other
+// command may run its own model, so it runs alone: it waits for local model
+// work to end (the worker unloads models before it), and nothing local
+// starts beside it.
+type localUse struct{ slots, models, commands int }
+
+func (u *localUse) addRunning(rt *RunningTask) {
+	switch {
+	case rt.light:
+	case rt.spec.Model == "command":
+		u.slots++
+		u.commands++
+	default:
+		u.slots++
+		u.models++
+	}
+}
+
+// free reports whether t may start locally now, as far as other local
+// work goes.
+func (u localUse) free(cfg config.Config, t *queue.Task, light bool) bool {
+	switch {
+	case light:
+		return true
+	case u.commands > 0 || u.slots >= cfg.Worker.LocalParallel:
+		return false
+	case t.Kind == queue.KindCommand:
+		return u.models == 0
+	}
+	return true
 }
 
 // SetNote changes a task's status and note, but only if nobody changed its
@@ -1020,7 +1062,7 @@ func (w *Worker) unloadIfNeeded(m MachineState) {
 		return
 	}
 	for _, rt := range w.Running {
-		if !rt.cloud {
+		if !rt.cloud && !rt.light {
 			return // still stopping
 		}
 	}

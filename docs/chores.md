@@ -67,7 +67,15 @@ machinefriends ok folder-labels 0                     # back to normal
   understanding and checking pick their models as usual, and a different
   model at least as strong checks the result.
 - `light` lets the chore's own command (gathering, preparing batches) run
-  while you use the Mac; never on battery or under memory pressure.
+  while you use the Mac; never on battery or under memory pressure. A light
+  command runs no model of its own, so it takes no local slot and runs
+  beside model work, and models stay loaded for it. Any other command may
+  run its own model: it waits until no local model task runs, models are
+  unloaded first, and nothing local starts beside it.
+- `"worker": {"local_parallel": 2}` in `config.json` runs two local tasks
+  at once (default 1). It pays off when Ollama serves two requests at once
+  (`OLLAMA_NUM_PARALLEL`) and the chore keeps more than one batch in
+  flight; mark the chore `light` so its tick doesn't wait for a free slot.
 - A chore that keeps its data local by submitting with `--local-only` sees
   `MF_CLOUD_OK` (the amount) in its environment when you have given the
   order money, and may then leave `--local-only` off; it can also keep
