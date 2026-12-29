@@ -19,12 +19,13 @@ import (
 
 func TestRoleSettings(t *testing.T) {
 	task := &queue.Task{}
-	for _, arg := range []string{"execute.temp=0.9", "evaluate.seed=3", "execute.top_k=20"} {
+	for _, arg := range []string{"execute.temp=0.9", "evaluate.seed=3", "execute.top_k=20", "understand.think=low"} {
 		if err := parseRoleSetting(task, arg); err != nil {
 			t.Fatalf("%s: %v", arg, err)
 		}
 	}
-	if task.Settings["execute"]["temperature"] != 0.9 || task.Settings["execute"]["top_k"] != 20 || task.Settings["evaluate"]["seed"] != 3 {
+	if task.Settings["execute"]["temperature"] != 0.9 || task.Settings["execute"]["top_k"] != 20 || task.Settings["evaluate"]["seed"] != 3 ||
+		task.Settings["understand"]["think"] != "low" {
 		t.Errorf("settings = %v", task.Settings)
 	}
 	for _, bad := range []string{"temp=0.9", "judge.temp=1", "execute.model=x", "execute.temp=hot"} {

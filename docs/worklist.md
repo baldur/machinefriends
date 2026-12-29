@@ -275,6 +275,12 @@ they count as cloud models, so local-only tasks never use them.
 `submit --set execute.temp=0.9 --set evaluate.seed=1 "…"`. Every attempt
 records the options it used (`show`).
 
+`think` among a role's options sets a reasoning model's thinking for that
+role (`"off"`, `"on"` or a level such as `"low"`), over the model entry's own
+`think`: `"understand:data": {"options": {"think": "low"}}` keeps a data
+task's planning short while the checking keeps its default. A task can do
+the same with `--set execute.think=off`.
+
 | Status | Meaning |
 |---|---|
 | `queued` | waiting; the note says why (machine busy, waiting for another task…) |

@@ -213,18 +213,22 @@ func parseRoleSetting(t *queue.Task, arg string) error {
 	if err != nil {
 		return err
 	}
-	if _, known := agent.LookupParam(settings[0].Key); !known {
-		return fmt.Errorf("--set: %q is not a sampling setting (temperature, top_p, top_k, seed...)", settings[0].Key)
-	}
-	a := agent.NewAgent("x", 1)
-	if err := agent.ApplySettings(a, settings); err != nil {
-		return err
-	}
 	if t.Settings == nil {
 		t.Settings = map[string]map[string]any{}
 	}
 	if t.Settings[role] == nil {
 		t.Settings[role] = map[string]any{}
+	}
+	if settings[0].Key == "think" { // a reasoning model's thinking: off, on or a level
+		t.Settings[role]["think"] = settings[0].Value
+		return nil
+	}
+	if _, known := agent.LookupParam(settings[0].Key); !known {
+		return fmt.Errorf("--set: %q is not a sampling setting (temperature, top_p, top_k, seed..., or think)", settings[0].Key)
+	}
+	a := agent.NewAgent("x", 1)
+	if err := agent.ApplySettings(a, settings); err != nil {
+		return err
 	}
 	for k, v := range a.Options {
 		t.Settings[role][k] = v

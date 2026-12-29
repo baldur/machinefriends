@@ -62,13 +62,46 @@ func roleOptions(spec config.ModelSpec, cfg config.Config, t *queue.Task, role s
 	return out
 }
 
-// roleAgent makes an unattended slot for a model in a role.
+// roleAgent makes an unattended slot for a model in a role. A "think"
+// among the options (from the role's config or the task's --set, e.g.
+// "roles": {"understand": {"options": {"think": "low"}}}) sets the
+// model's thinking for that role instead of being sent as an option; it
+// wins over the model entry's own think, as role options win over the
+// model's.
 func roleAgent(spec config.ModelSpec, opts map[string]any, maxTurns int) *agent.Agent {
 	a := agentFor(spec, maxTurns)
 	for k, v := range opts {
+		if k == "think" {
+			a.Think = thinkSetting(v)
+			delete(a.Options, k) // a model entry's options may carry it too
+			continue
+		}
 		a.Options[k] = v
 	}
 	return a
+}
+
+// thinkSetting reads a think option: false/true or "off", "on", a level.
+func thinkSetting(v any) string {
+	switch v := v.(type) {
+	case bool:
+		if v {
+			return "on"
+		}
+		return "off"
+	case string:
+		switch s := strings.ToLower(strings.TrimSpace(v)); s {
+		case "false", "no":
+			return "off"
+		case "true", "yes":
+			return "on"
+		case "default", "auto":
+			return ""
+		default:
+			return s
+		}
+	}
+	return ""
 }
 
 func strengthOf(cfg config.Config, name string) int {

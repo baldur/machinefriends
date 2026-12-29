@@ -79,6 +79,7 @@ const QueueHelp = `work queue:
                          quick (no confirm step) or thorough (a second evaluator
                          must agree; data tasks get a second model's pass)
       --set ROLE.K=V     a sampling setting for one role, e.g. --set execute.temp=0.9
+                         or --set execute.think=off (a reasoning model's thinking)
                          (roles: understand, confirm, execute, evaluate; repeatable)
       --wait             wait for the verdict, then print the task (exit code below)
       --json             print the task as JSON on stdout, at once (with --wait: the

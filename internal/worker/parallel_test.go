@@ -84,3 +84,21 @@ func TestASpecsThinkingGoesToItsAgent(t *testing.T) {
 		t.Errorf("think = %q", a.Think)
 	}
 }
+
+// A role's think (config or --set) sets the thinking for that role, wins
+// over the model entry's own, and is never sent to Ollama as an option.
+func TestARolesThinkSetting(t *testing.T) {
+	spec := config.ModelSpec{Name: "quick", Model: "m", Think: "off", Options: map[string]any{"num_predict": 100}}
+	if a := roleAgent(spec, map[string]any{"temperature": 0.1}, 1); a.Think != "off" {
+		t.Errorf("the model's own: %q", a.Think)
+	}
+	for v, want := range map[any]string{"low": "low", false: "off", true: "on", "default": ""} {
+		a := roleAgent(spec, map[string]any{"think": v}, 1)
+		if a.Think != want {
+			t.Errorf("think %v: %q, want %q", v, a.Think, want)
+		}
+		if _, sent := a.Options["think"]; sent {
+			t.Errorf("think %v sent as an Ollama option", v)
+		}
+	}
+}
