@@ -78,3 +78,9 @@ func TestACommandNeverUnloadsARunningTasksModel(t *testing.T) {
 		t.Errorf("it says why: %s %q", got.Status, got.Note)
 	}
 }
+
+func TestASpecsThinkingGoesToItsAgent(t *testing.T) {
+	if a := agentFor(config.ModelSpec{Name: "quick", Model: "m", Think: "off"}, 5); a.Think != "off" {
+		t.Errorf("think = %q", a.Think)
+	}
+}

@@ -377,6 +377,13 @@ them for work with images (so a 21 GB vision model isn't loaded for code).
 Work on images only goes to vision models; with none allowed, the task is
 blocked and says why.
 
+A reasoning model thinks before it answers, at its own default level unless
+the model's entry says otherwise: `"think": "off"` answers straight away
+(several times fewer tokens, so much faster), `"low"` or `"high"` pick a
+level the model offers (`ollama show MODEL` lists them), `"on"` turns it on.
+Two entries for the same model with different `think` settings are two
+models to the worker, so a client can measure one against the other.
+
 Prices marked as estimates aren't in the AWS price list API; check your bill
 and adjust `bedrock.prices`.
 

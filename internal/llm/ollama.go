@@ -104,8 +104,9 @@ type ChatRequest struct {
 	Messages []Message
 	Options  map[string]any // temperature, top_p, num_ctx, ...
 	Tools    []any          // native tool calling, or nil
-	// Think: "" the model's own default, "on", or "off" (for a reasoning
-	// model: answer without thinking first, which is faster).
+	// Think: "" the model's own default, "on", "off" (for a reasoning
+	// model: answer without thinking first, which is faster), or a level
+	// the model offers, such as "low" or "high".
 	Think string
 	// OnThinking, when set with streaming, gets the thinking as it arrives.
 	OnThinking func(string)
@@ -145,6 +146,11 @@ func chat(ctx context.Context, req ChatRequest, onToken func(string)) (Message, 
 	case "on":
 		if info, err := FetchModelInfo(ctx, req.Model); err == nil && info.Thinking {
 			body["think"] = true // asking one that can't is an error
+		}
+	case "", "hide":
+	default: // a level, e.g. "low"
+		if info, err := FetchModelInfo(ctx, req.Model); err == nil && info.Thinking {
+			body["think"] = req.Think
 		}
 	}
 	jsonData, err := json.Marshal(body)

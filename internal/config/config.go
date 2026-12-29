@@ -46,6 +46,11 @@ type ModelSpec struct {
 	// VisionOnly keeps a vision model for work with images, so it isn't
 	// picked (and loaded) for plain text or code.
 	VisionOnly bool `json:"vision_only,omitempty"`
+	// Think sets a reasoning model's thinking for work done with this spec:
+	// "" the model's own default, "off" (answer straight away: much
+	// faster), "on", or a level the model offers ("low", "high"...;
+	// `ollama show` lists them). Models that don't think ignore it.
+	Think string `json:"think,omitempty"`
 }
 
 // ModelFamily is the family a model belongs to (qwen, mistral, openai,

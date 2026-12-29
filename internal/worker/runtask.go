@@ -427,6 +427,7 @@ func agentFor(spec config.ModelSpec, maxTurns int) *agent.Agent {
 	a.MaxTurns = maxTurns
 	a.Stream = true
 	a.Unattended = true
+	a.Think = spec.Think
 	for k, v := range spec.Options {
 		a.Options[k] = v
 	}
